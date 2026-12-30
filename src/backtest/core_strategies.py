@@ -113,8 +113,12 @@ def prepare_m15_market_arrays(
 
     h_s = pd.Series(highs)
     l_s = pd.Series(lows)
+    c_s = pd.Series(closes)
     hh20_prev = h_s.rolling(20).max().shift(1).to_numpy(dtype=np.float64)
     ll20_prev = l_s.rolling(20).min().shift(1).to_numpy(dtype=np.float64)
+    sma20 = c_s.rolling(20).mean().to_numpy(dtype=np.float64)
+    std20 = c_s.rolling(20).std(ddof=0).to_numpy(dtype=np.float64)
+    std20_ma50 = pd.Series(std20).rolling(50).mean().to_numpy(dtype=np.float64)
 
     h1_e20, h1_e50, h1_atr14, h1_adx14 = compute_causal_htf_state(times, h1_df, 3600)
     h4_e20, h4_e50, h4_atr14, h4_adx14 = compute_causal_htf_state(times, h4_df, 14400)
@@ -138,6 +142,9 @@ def prepare_m15_market_arrays(
         "adx14": adx14,
         "hh20_prev": hh20_prev,
         "ll20_prev": ll20_prev,
+        "sma20": sma20,
+        "std20": std20,
+        "std20_ma50": std20_ma50,
         "h1_ema20": h1_e20,
         "h1_ema50": h1_e50,
         "h1_atr14": h1_atr14,
@@ -343,7 +350,8 @@ def run_s2_session_orb(
     arr: dict[str, np.ndarray],
     *,
     total_cost_px: float = 0.40,
-    tp_r: float = 2.0,
+    tp_r: float | None = 2.0,
+    trail_atr_mult: float | None = None,
     be_trigger_r: float | None = None,
     name: str = "S2_SessionORB",
 ) -> list[CoreTrade]:
@@ -414,7 +422,7 @@ def run_s2_session_orb(
             entry_idx=t + 1,
             sl_dist=sl_dist,
             tp_r=tp_r,
-            trail_atr_mult=None,
+            trail_atr_mult=trail_atr_mult,
             trail_start_r=1.0,
             be_trigger_r=be_trigger_r,
             eod_flat_hour_min=(20, 45),
@@ -524,6 +532,256 @@ def run_s3_trend_pullback(
             be_trigger_r=be_trigger_r,
             eod_flat_hour_min=None,
             max_hold_bars=96,
+            total_cost_px=total_cost_px,
+        )
+        trades.append(tr)
+        next_free_idx = tr.exit_idx + 1
+
+    return trades
+
+
+def run_s4_h1_pullback(
+    arr: dict[str, np.ndarray],
+    *,
+    total_cost_px: float = 0.40,
+    tp_r: float | None = 2.0,
+    trail_atr_mult: float | None = None,
+    name: str = "S4_H1Pullback",
+) -> list[CoreTrade]:
+    """Strategy 4: Single-HTF (H1 Only) Trend EMA Pullback (removes slow H4 lag; NO BE)."""
+    opens = arr["open"]
+    highs = arr["high"]
+    lows = arr["low"]
+    closes = arr["close"]
+    ema20 = arr["ema20"]
+    ema50 = arr["ema50"]
+    atr14 = arr["atr14"]
+    rsi14 = arr["rsi14"]
+    h1_e20 = arr["h1_ema20"]
+    h1_e50 = arr["h1_ema50"]
+    h1_adx = arr["h1_adx14"]
+    hours = arr["hour"]
+    n = len(closes)
+
+    trades: list[CoreTrade] = []
+    next_free_idx = 220
+
+    for t in range(220, n - 2):
+        if t < next_free_idx:
+            continue
+        hr = int(hours[t])
+        if hr < 7 or hr > 19:
+            continue
+        a14 = float(atr14[t])
+        if not (
+            np.isfinite(a14) and a14 > 0.0
+            and np.isfinite(h1_e20[t]) and np.isfinite(h1_e50[t]) and np.isfinite(h1_adx[t])
+            and np.isfinite(rsi14[t - 1])
+        ):
+            continue
+        if float(h1_adx[t]) < 20.0:
+            continue
+
+        o, h, l, c = float(opens[t]), float(highs[t]), float(lows[t]), float(closes[t])
+        e20, e50 = float(ema20[t]), float(ema50[t])
+        prev_rsi = float(rsi14[t - 1])
+
+        direction = 0
+        raw_sl = 0.0
+        if (
+            float(h1_e20[t]) > float(h1_e50[t])
+            and e20 > e50
+            and min(l, float(lows[t - 1])) <= e20
+            and l >= e50 - 0.5 * a14
+            and prev_rsi <= 50.0
+            and c > o
+            and c > e20
+            and c > float(highs[t - 1])
+        ):
+            direction = 1
+            raw_sl = (c - min(l, float(lows[t - 1]))) + 0.25 * a14
+        elif (
+            float(h1_e20[t]) < float(h1_e50[t])
+            and e20 < e50
+            and max(h, float(highs[t - 1])) >= e20
+            and h <= e50 + 0.5 * a14
+            and prev_rsi >= 50.0
+            and c < o
+            and c < e20
+            and c < float(lows[t - 1])
+        ):
+            direction = -1
+            raw_sl = (max(h, float(highs[t - 1])) - c) + 0.25 * a14
+
+        if direction == 0:
+            continue
+
+        sl_dist = float(np.clip(raw_sl, 1.5 * a14, 2.5 * a14))
+        tr = _simulate_position(
+            arr=arr,
+            strategy=name,
+            direction=direction,
+            entry_idx=t + 1,
+            sl_dist=sl_dist,
+            tp_r=tp_r,
+            trail_atr_mult=trail_atr_mult,
+            trail_start_r=1.0,
+            be_trigger_r=None,
+            eod_flat_hour_min=None,
+            max_hold_bars=128,
+            total_cost_px=total_cost_px,
+        )
+        trades.append(tr)
+        next_free_idx = tr.exit_idx + 1
+
+    return trades
+
+
+def run_s5_stop_hunt_reversal(
+    arr: dict[str, np.ndarray],
+    *,
+    total_cost_px: float = 0.40,
+    tp_r: float = 2.0,
+    name: str = "S5_StopHuntReversal",
+) -> list[CoreTrade]:
+    """Strategy 5: Pure OHLC 20-Bar High/Low Sweep & Snap-Back Reversal (ZERO candlestick library)."""
+    opens = arr["open"]
+    highs = arr["high"]
+    lows = arr["low"]
+    closes = arr["close"]
+    atr14 = arr["atr14"]
+    hh20 = arr["hh20_prev"]
+    ll20 = arr["ll20_prev"]
+    h1_adx = arr["h1_adx14"]
+    hours = arr["hour"]
+    n = len(closes)
+
+    trades: list[CoreTrade] = []
+    next_free_idx = 220
+
+    for t in range(220, n - 2):
+        if t < next_free_idx:
+            continue
+        hr = int(hours[t])
+        if hr < 7 or hr > 20:
+            continue
+        a14 = float(atr14[t])
+        if not (
+            np.isfinite(a14) and a14 > 0.0
+            and np.isfinite(hh20[t]) and np.isfinite(ll20[t])
+            and np.isfinite(h1_adx[t])
+        ):
+            continue
+        # Avoid fading extreme parabolic H1 runaway moves
+        if float(h1_adx[t]) >= 35.0:
+            continue
+
+        o, h, l, c = float(opens[t]), float(highs[t]), float(lows[t]), float(closes[t])
+        direction = 0
+        raw_sl = 0.0
+        # Pure High/Low/Close sweep rules: pierce 20-bar extreme and close strictly back inside
+        if l < float(ll20[t]) and c > float(ll20[t]) and c > o:
+            direction = 1
+            raw_sl = (c - l) + 0.35 * a14
+        elif h > float(hh20[t]) and c < float(hh20[t]) and c < o:
+            direction = -1
+            raw_sl = (h - c) + 0.35 * a14
+
+        if direction == 0:
+            continue
+
+        sl_dist = float(np.clip(raw_sl, 1.25 * a14, 2.25 * a14))
+        tr = _simulate_position(
+            arr=arr,
+            strategy=name,
+            direction=direction,
+            entry_idx=t + 1,
+            sl_dist=sl_dist,
+            tp_r=tp_r,
+            trail_atr_mult=None,
+            trail_start_r=1.0,
+            be_trigger_r=None,
+            eod_flat_hour_min=None,
+            max_hold_bars=96,
+            total_cost_px=total_cost_px,
+        )
+        trades.append(tr)
+        next_free_idx = tr.exit_idx + 1
+
+    return trades
+
+
+def run_s6_squeeze_breakout(
+    arr: dict[str, np.ndarray],
+    *,
+    total_cost_px: float = 0.40,
+    tp_r: float | None = None,
+    trail_atr_mult: float | None = 2.5,
+    name: str = "S6_SqueezeBreakout",
+) -> list[CoreTrade]:
+    """Strategy 6: Volatility Compression (ATR + BB Width Squeeze) Breakout with H1 Trend."""
+    closes = arr["close"]
+    atr14 = arr["atr14"]
+    atr50 = arr["atr50"]
+    sma20 = arr["sma20"]
+    std20 = arr["std20"]
+    std20_ma50 = arr["std20_ma50"]
+    h1_e20 = arr["h1_ema20"]
+    h1_e50 = arr["h1_ema50"]
+    hours = arr["hour"]
+    n = len(closes)
+
+    trades: list[CoreTrade] = []
+    next_free_idx = 220
+
+    for t in range(220, n - 2):
+        if t < next_free_idx:
+            continue
+        hr = int(hours[t])
+        if hr < 7 or hr > 20:
+            continue
+        a14 = float(atr14[t])
+        a14_p = float(atr14[t - 1])
+        a50_p = float(atr50[t - 1])
+        s20 = float(std20[t])
+        s20_p = float(std20[t - 1])
+        s20_ma_p = float(std20_ma50[t - 1])
+        m20 = float(sma20[t])
+        if not (
+            np.isfinite(a14) and a14 > 0.0
+            and np.isfinite(a14_p) and np.isfinite(a50_p) and a50_p > 0.0
+            and np.isfinite(s20) and np.isfinite(s20_p) and np.isfinite(s20_ma_p) and np.isfinite(m20)
+            and np.isfinite(h1_e20[t]) and np.isfinite(h1_e50[t])
+        ):
+            continue
+
+        # Prior bar must be in genuine volatility compression (squeeze)
+        if (a14_p / a50_p) > 0.85 or s20_p >= s20_ma_p:
+            continue
+
+        c = float(closes[t])
+        direction = 0
+        if c > (m20 + 2.0 * s20) and float(h1_e20[t]) > float(h1_e50[t]):
+            direction = 1
+        elif c < (m20 - 2.0 * s20) and float(h1_e20[t]) < float(h1_e50[t]):
+            direction = -1
+
+        if direction == 0:
+            continue
+
+        sl_dist = 2.0 * a14
+        tr = _simulate_position(
+            arr=arr,
+            strategy=name,
+            direction=direction,
+            entry_idx=t + 1,
+            sl_dist=sl_dist,
+            tp_r=tp_r,
+            trail_atr_mult=trail_atr_mult,
+            trail_start_r=1.0,
+            be_trigger_r=None,
+            eod_flat_hour_min=None,
+            max_hold_bars=192,
             total_cost_px=total_cost_px,
         )
         trades.append(tr)

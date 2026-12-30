@@ -11,6 +11,9 @@ from src.backtest.core_strategies import (
     run_s1_donchian_trail,
     run_s2_session_orb,
     run_s3_trend_pullback,
+    run_s4_h1_pullback,
+    run_s5_stop_hunt_reversal,
+    run_s6_squeeze_breakout,
     summarize_core_trades,
 )
 
@@ -50,7 +53,14 @@ def test_three_core_strategies_run_cleanly_non_overlapping() -> None:
     h4 = _make_synthetic_ohlc(120, 14400, drift=0.64)
     arr = prepare_m15_market_arrays(m15, h1, h4)
 
-    for fn in (run_s1_donchian_trail, run_s2_session_orb, run_s3_trend_pullback):
+    for fn in (
+        run_s1_donchian_trail,
+        run_s2_session_orb,
+        run_s3_trend_pullback,
+        run_s4_h1_pullback,
+        run_s5_stop_hunt_reversal,
+        run_s6_squeeze_breakout,
+    ):
         trades = fn(arr, total_cost_px=0.40)
         for prev, nxt in zip(trades, trades[1:]):
             assert nxt.entry_idx > prev.exit_idx
