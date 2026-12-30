@@ -1,32 +1,40 @@
-# AuraQuant Quant Validation Report — M15 (2026-12-30 18:38)
+# AuraQuant Quant Validation Report — M15 (2026-12-30 18:43)
 
-- **Timeframe:** `M15` | **Dataset:** `23,929` causal samples (`{'MT5': 60000}`) | TP=`1.50R` | Embargo=`24h`
-- **Total Concatenated OOS Trades:** `290` across `6` sequential rolling folds
+- **Timeframe:** `M15` | **Dataset:** `103,454` causal samples (`{'MT5': 240000}`) | TP=`1.50R` | Embargo=`24h`
+- **Total Concatenated OOS Trades:** `1277` across `6` sequential rolling folds | **OOS Span:** `2025-09-18` → `2026-12-29` (467 days ≈ **15.3 months**)
 
 ## 1. Rolling Walk-Forward (Purged Out-of-Sample Folds)
 | Fold | Train Window | Test Window (OOS) | Embargo Purged | Thr | OOS Trades | WR % | PF | Expectancy (R) | Total R |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 2026-05-15..2026-09-04 | 2026-09-06..2026-09-25 | 0 | 0.4065 | 33 | 57.6% | 1.98 | +0.414R | +13.68R |
-| 2 | 2026-06-02..2026-09-24 | 2026-09-25..2026-10-14 | 162 | 0.3839 | 25 | 20.0% | 0.38 | -0.500R | -12.50R |
-| 3 | 2026-06-21..2026-10-13 | 2026-10-14..2026-11-02 | 146 | 0.3933 | 29 | 48.3% | 1.37 | +0.192R | +5.57R |
-| 4 | 2026-07-10..2026-10-30 | 2026-11-02..2026-11-20 | 164 | 0.3869 | 54 | 57.4% | 2.02 | +0.435R | +23.50R |
-| 5 | 2026-07-29..2026-11-20 | 2026-11-22..2026-12-10 | 0 | 0.4101 | 82 | 39.0% | 0.96 | -0.024R | -2.00R |
-| 6 | 2026-08-17..2026-12-09 | 2026-12-10..2026-12-29 | 179 | 0.3925 | 67 | 44.8% | 1.22 | +0.119R | +8.00R |
+| 1 | 2024-06-07..2025-09-17 | 2025-09-18..2025-12-05 | 175 | 0.3921 | 305 | 43.0% | 1.13 | +0.072R | +21.88R |
+| 2 | 2024-08-23..2025-12-04 | 2025-12-05..2026-02-20 | 150 | 0.4004 | 255 | 45.1% | 1.21 | +0.114R | +29.03R |
+| 3 | 2024-11-10..2026-02-20 | 2026-02-22..2026-05-08 | 124 | 0.4038 | 159 | 33.3% | 0.74 | -0.172R | -27.32R |
+| 4 | 2025-01-26..2026-05-08 | 2026-05-10..2026-07-27 | 0 | 0.3988 | 234 | 46.6% | 1.26 | +0.135R | +31.64R |
+| 5 | 2025-04-14..2026-07-24 | 2026-07-27..2026-10-13 | 42 | 0.3958 | 136 | 27.2% | 0.57 | -0.304R | -41.37R |
+| 6 | 2025-07-01..2026-10-12 | 2026-10-13..2026-12-29 | 114 | 0.4034 | 188 | 40.4% | 0.99 | -0.005R | -0.88R |
 
 ## 2. 3-Way Exit A/B Test (Identical OOS Signals)
 | Exit Mode | Trades | Win Rate | Avg Win (R) | Avg Loss (R) | Expectancy (R) | Profit Factor | Total R | Max DD (R) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Baseline (Fixed SL/TP 1.5R) | 290 | 45.2% | +1.490R | -1.000R | **+0.1250R** | **1.228** | +36.25R | 24.50R |
-| Simple BE (1.0R -> +0.05R) | 290 | 52.8% | +1.052R | -1.000R | **+0.0825R** | **1.175** | +23.92R | 26.25R |
-| 5-Step Profit-Trap Ladder | 290 | 57.9% | +0.773R | -0.914R | **+0.0631R** | **1.164** | +18.29R | 16.16R |
+| Baseline (Fixed SL/TP 1.5R) | 1277 | 40.8% | +1.436R | -0.972R | **+0.0102R** | **1.018** | +12.98R | 56.02R |
+| Simple BE (1.0R -> +0.05R) | 1277 | 50.2% | +1.040R | -0.978R | **+0.0349R** | **1.072** | +44.54R | 42.63R |
+| 5-Step Profit-Trap Ladder | 1277 | 54.2% | +0.798R | -0.872R | **+0.0331R** | **1.083** | +42.29R | 35.09R |
 
-> **Best Expectancy Exit Mode on OOS:** `baseline` (`+0.1250R/trade`, PF `1.228`)
+> **Best Expectancy Exit Mode on OOS:** `simple_be` (`+0.0349R/trade`, PF `1.072`)
+
+## 2B. Per-Symbol OOS Breakdown (Mode: `baseline`)
+| Symbol | OOS Trades | Win Rate | Avg Win (R) | Avg Loss (R) | Expectancy (R) | Profit Factor | Total R | Max DD (R) | MC Prob(Profit) @0.5% |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| XAUUSDc | 832 | 43.1% | +1.467R | -0.987R | **+0.0722R** | **1.129** | +60.09R | 51.44R | 0.0% |
+| EURUSDc | 211 | 36.0% | +1.328R | -0.936R | **-0.1203R** | **0.799** | -25.38R | 27.88R | 0.0% |
+| USDJPYc | 176 | 38.1% | +1.371R | -0.971R | **-0.0795R** | **0.868** | -13.99R | 25.09R | 0.0% |
+| AUDUSDc | 58 | 32.8% | +1.500R | -0.929R | **-0.1334R** | **0.786** | -7.74R | 16.04R | 0.0% |
 
 ## 3. Monte Carlo Stress Test (3,000 runs | Mode: `baseline` | Slippage 0.02–0.08R | Drop 7.5% Winners)
 | Risk / Trade | Prob(Profit) | Median Return | 5th Pct Return | Median Max DD | **95th Pct Max DD** | 99th Pct Max DD |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 0.50% | 93.3% | +3.31% | -0.49% | 9.44% | **14.17%** | 16.38% |
-| 1.00% | 89.1% | +5.60% | -2.00% | 18.26% | **26.55%** | 30.32% |
+| 0.50% | 0.0% | -42.08% | -46.18% | 45.79% | **51.02%** | 53.71% |
+| 1.00% | 0.0% | -67.89% | -72.26% | 71.75% | **76.86%** | 79.26% |
 
 ## 4. Gemini API Critic Counterfactual A/B Log
 - Log file `C:\Users\Admin\AppData\Roaming\MetaQuotes\Terminal\Common\Files\aq_gemini_ab_log.csv` currently has `0` entries — once `AuraQuant v5.16` runs, every Gemini APPROVE/REJECT/DOWNGRADE is automatically logged here for counterfactual A/B scoring.

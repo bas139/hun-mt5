@@ -7,6 +7,7 @@ from datetime import datetime
 from pathlib import Path
 
 from src.backtest.quant_validation import (
+    compute_exit_metrics,
     compare_exit_modes_ab,
     evaluate_gemini_ab_csv,
     load_live_mt5_validation_dataset,
@@ -77,11 +78,22 @@ def main() -> None:
     mc_10 = run_monte_carlo_stress_test(mc_r, n_runs=args.mc_runs, risk_pct=1.00)
     gem_ab = evaluate_gemini_ab_csv(args.ab_csv, bars_by_sym_tf=bars_cache)
 
+    oos_span_str = "N/A"
+    if folds:
+        try:
+            d0 = datetime.strptime(folds[0].test_start, "%Y-%m-%d")
+            d1 = datetime.strptime(folds[-1].test_end, "%Y-%m-%d")
+            days = max(1, (d1 - d0).days)
+            months = days / 30.4375
+            oos_span_str = f"`{folds[0].test_start}` → `{folds[-1].test_end}` ({days} days ≈ **{months:.1f} months**)"
+        except Exception:
+            pass
+
     lines = [
         f"# AuraQuant Quant Validation Report — {tf} ({datetime.now().strftime('%Y-%m-%d %H:%M')})",
         "",
         f"- **Timeframe:** `{tf}` | **Dataset:** `{len(df):,}` causal samples (`{sources}`) | TP=`{args.tp_r:.2f}R` | Embargo=`{args.embargo_hours:.0f}h`",
-        f"- **Total Concatenated OOS Trades:** `{len(oos_df)}` across `{len(folds)}` sequential rolling folds",
+        f"- **Total Concatenated OOS Trades:** `{len(oos_df)}` across `{len(folds)}` sequential rolling folds | **OOS Span:** {oos_span_str}",
         "",
         "## 1. Rolling Walk-Forward (Purged Out-of-Sample Folds)",
         "| Fold | Train Window | Test Window (OOS) | Embargo Purged | Thr | OOS Trades | WR % | PF | Expectancy (R) | Total R |",
@@ -111,6 +123,24 @@ def main() -> None:
             f"**{m.expectancy_r:+.4f}R** | **{m.profit_factor:.3f}** | {m.total_r:+.2f}R | {m.max_dd_r:.2f}R |"
         )
     lines.append(f"\n> **Best Expectancy Exit Mode on OOS:** `{best_mode_key}` (`{ab_res[best_mode_key].expectancy_r:+.4f}R/trade`, PF `{ab_res[best_mode_key].profit_factor:.3f}`)")
+
+    if not oos_df.empty and "symbol" in oos_df.columns:
+        lines += [
+            "",
+            f"## 2B. Per-Symbol OOS Breakdown (Mode: `{mc_mode_key}`)",
+            "| Symbol | OOS Trades | Win Rate | Avg Win (R) | Avg Loss (R) | Expectancy (R) | Profit Factor | Total R | Max DD (R) | MC Prob(Profit) @0.5% |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+        col_r = f"r_{mc_mode_key}"
+        for sym in [p[0] for p in pairs]:
+            sub = oos_df[oos_df["symbol"] == sym]
+            arr = sub[col_r].to_numpy() if not sub.empty else []
+            sm = compute_exit_metrics(sym, arr)
+            smc = run_monte_carlo_stress_test(arr, n_runs=args.mc_runs, risk_pct=args.risk_pct)
+            lines.append(
+                f"| {sym} | {sm.trades} | {sm.win_rate_pct:.1f}% | {sm.avg_win_r:+.3f}R | {sm.avg_loss_r:+.3f}R | "
+                f"**{sm.expectancy_r:+.4f}R** | **{sm.profit_factor:.3f}** | {sm.total_r:+.2f}R | {sm.max_dd_r:.2f}R | {smc.prob_profit_pct:.1f}% |"
+            )
 
     lines += [
         "",
