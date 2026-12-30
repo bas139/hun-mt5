@@ -318,9 +318,9 @@ def _simulate_sniper_outcome(
     lows: np.ndarray,
     closes: np.ndarray,
     start_idx: int,
-    horizon: int = 42,
+    horizon: int = 48,
 ) -> tuple[int, float]:
-    """Simulate clean sniper TP/SL outcome (TP=1.25R)."""
+    """Simulate clean sniper TP/SL outcome (conservative SL-first ordering)."""
     n = len(closes)
     end_idx = min(n - 1, start_idx + horizon)
     if end_idx <= start_idx or sl_dist <= 0.0:
@@ -346,7 +346,7 @@ def _simulate_sniper_outcome(
     return (1 if final_r > 0.0 else 0), round(float(final_r), 3)
 
 
-def extract_pattern_samples_from_df(
+def extract_pattern_samples_with_times_from_df(
     symbol: str,
     tf_str: str,
     df: pd.DataFrame,
@@ -355,12 +355,18 @@ def extract_pattern_samples_from_df(
     htf2_df: pd.DataFrame | None = None,
     d1_df: pd.DataFrame | None = None,
     spread_override: float | None = None,
-    horizon: int = 42,
-) -> tuple[pd.DataFrame, np.ndarray, np.ndarray]:
-    """Extract strictly causal 39-feature Quad-TF rows and outcomes from OHLCV history."""
+    tp_r: float = 1.50,
+    horizon: int = 48,
+) -> tuple[pd.DataFrame, np.ndarray, np.ndarray, np.ndarray]:
+    """Extract strictly causal 39-feature Quad-TF rows, outcomes, and bar timestamps."""
     n = len(df)
     if n < 250:
-        return pd.DataFrame(columns=EA_FEATURE_NAMES), np.array([], dtype=np.int64), np.array([], dtype=np.float64)
+        return (
+            pd.DataFrame(columns=EA_FEATURE_NAMES),
+            np.array([], dtype=np.int64),
+            np.array([], dtype=np.float64),
+            np.array([], dtype=np.int64),
+        )
 
     spec = get_symbol_spec(symbol)
     default_spread = spec.typical_spread_points * spec.point
@@ -423,6 +429,7 @@ def extract_pattern_samples_from_df(
     rows: list[list[float]] = []
     labels: list[int] = []
     r_outcomes: list[float] = []
+    sample_times: list[int] = []
     last_pat_key = ""
 
     for t in range(25, n - horizon):
@@ -578,7 +585,7 @@ def extract_pattern_samples_from_df(
         raw_sl = abs(closes[t] - inval)
         min_sl_bound = max(1.15 * atr_val, 4.0 * spread)
         sl_dist = float(np.clip(raw_sl if raw_sl > 0 else 1.40 * atr_val, min_sl_bound, 1.75 * atr_val))
-        tp_dist = 1.25 * sl_dist
+        tp_dist = float(tp_r) * sl_dist
 
         dt = datetime.fromtimestamp(int(times[t]), tz=timezone.utc)
         hour_rad = 2.0 * math.pi * (dt.hour + dt.minute / 60.0) / 24.0
@@ -640,22 +647,78 @@ def extract_pattern_samples_from_df(
         rows.append(feat_row)
         labels.append(win_y)
         r_outcomes.append(r_out)
+        sample_times.append(int(times[t]))
 
     if not rows:
-        return pd.DataFrame(columns=EA_FEATURE_NAMES), np.array([], dtype=np.int64), np.array([], dtype=np.float64)
+        return (
+            pd.DataFrame(columns=EA_FEATURE_NAMES),
+            np.array([], dtype=np.int64),
+            np.array([], dtype=np.float64),
+            np.array([], dtype=np.int64),
+        )
 
     X = pd.DataFrame(rows, columns=EA_FEATURE_NAMES).replace([np.inf, -np.inf], 0.0).fillna(0.0)
-    return X, np.asarray(labels, dtype=np.int64), np.asarray(r_outcomes, dtype=np.float64)
+    return (
+        X,
+        np.asarray(labels, dtype=np.int64),
+        np.asarray(r_outcomes, dtype=np.float64),
+        np.asarray(sample_times, dtype=np.int64),
+    )
+
+
+def extract_pattern_samples_from_df(
+    symbol: str,
+    tf_str: str,
+    df: pd.DataFrame,
+    htf_df: pd.DataFrame | None = None,
+    *,
+    htf2_df: pd.DataFrame | None = None,
+    d1_df: pd.DataFrame | None = None,
+    spread_override: float | None = None,
+    tp_r: float = 1.50,
+    horizon: int = 48,
+) -> tuple[pd.DataFrame, np.ndarray, np.ndarray]:
+    """Extract strictly causal 39-feature Quad-TF rows and outcomes from OHLCV history."""
+    X, y, r, _ = extract_pattern_samples_with_times_from_df(
+        symbol,
+        tf_str,
+        df,
+        htf_df=htf_df,
+        htf2_df=htf2_df,
+        d1_df=d1_df,
+        spread_override=spread_override,
+        tp_r=tp_r,
+        horizon=horizon,
+    )
+    return X, y, r
 
 
 def build_mt5_meta_dataset(
     pairs: list[tuple[str, str]] | None = None,
     bars_per_pair: int = 10000,
     allow_network: bool = True,
+    *,
+    tp_r: float = 1.50,
+    horizon: int = 48,
+    cutoff_date: str | None = None,
+    embargo_hours: float = 24.0,
 ) -> EAMetaDataset:
-    """Build zero-leakage chronological train/ES/OOS validation dataset across MT5 pairs."""
+    """Build zero-leakage chronological train/ES/OOS validation dataset across MT5 pairs.
+
+    When `cutoff_date` (YYYY-MM-DD, inclusive end of embargo day) is given:
+      - OOS validation = bars with `time >= cutoff_date + 1 day (00:00 UTC)`
+      - Embargo purge  = `[cutoff_next_day - embargo_hours, cutoff_next_day)` dropped completely
+      - Training       = bars with `time < cutoff_next_day - embargo_hours`
+    """
     feed = MarketDataFeed()
     target_pairs = pairs or DEFAULT_TRAINING_PAIRS
+
+    cutoff_oos_ts: int | None = None
+    train_end_ts: int | None = None
+    if cutoff_date:
+        dt_cut = datetime.strptime(cutoff_date.strip(), "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        cutoff_oos_ts = int(dt_cut.timestamp()) + 86400
+        train_end_ts = cutoff_oos_ts - int(max(0.0, embargo_hours) * 3600.0)
 
     tr_X, tr_y, tr_r, tr_es = [], [], [], []
     va_X, va_y, va_r, va_hrs = [], [], [], []
@@ -668,14 +731,14 @@ def build_mt5_meta_dataset(
         htf1_str = HTF_STR_MAP.get(tf_up, "H1")
         htf2_str = HTF2_STR_MAP.get(tf_up, "H4")
 
-        htf1_df, _ = _fetch_mt5_or_feed(sym, htf1_str, max(1200, bars_per_pair // 2), feed, allow_network=allow_network)
-        htf2_df, _ = _fetch_mt5_or_feed(sym, htf2_str, max(1000, bars_per_pair // 3), feed, allow_network=allow_network)
-        d1_df, _ = _fetch_mt5_or_feed(sym, "D1", 1500, feed, allow_network=allow_network)
+        htf1_df, _ = _fetch_mt5_or_feed(sym, htf1_str, max(1500, bars_per_pair // 2), feed, allow_network=allow_network)
+        htf2_df, _ = _fetch_mt5_or_feed(sym, htf2_str, max(1200, bars_per_pair // 3), feed, allow_network=allow_network)
+        d1_df, _ = _fetch_mt5_or_feed(sym, "D1", 2500, feed, allow_network=allow_network)
 
         spec = get_symbol_spec(sym)
         live_spread = _get_live_mt5_spread(sym, spec.typical_spread_points * spec.point) if src == "MT5" else None
 
-        X, y, r = extract_pattern_samples_from_df(
+        X, y, r, ts_arr = extract_pattern_samples_with_times_from_df(
             sym,
             tf_str,
             df,
@@ -683,27 +746,48 @@ def build_mt5_meta_dataset(
             htf2_df=htf2_df,
             d1_df=d1_df,
             spread_override=live_spread,
-            horizon=42,
+            tp_r=tp_r,
+            horizon=horizon,
         )
         if len(X) < 25:
             continue
 
-        split = int(len(X) * 0.75)
-        embargo = min(12, max(2, len(X) // 20))
-        tr_end = max(10, split - embargo)
-        es_cut = max(6, int(tr_end * 0.82))
-        es_mask = np.zeros(tr_end, dtype=bool)
-        es_mask[es_cut:] = True
+        if cutoff_oos_ts is not None and train_end_ts is not None:
+            tr_mask = ts_arr < train_end_ts
+            va_mask = ts_arr >= cutoff_oos_ts
+            X_tr_i, y_tr_i, r_tr_i = X.loc[tr_mask].reset_index(drop=True), y[tr_mask], r[tr_mask]
+            X_va_i, y_va_i, r_va_i = X.loc[va_mask].reset_index(drop=True), y[va_mask], r[va_mask]
+            if len(X_tr_i) < 20 or len(X_va_i) < 5:
+                continue
+            es_cut = max(6, int(len(X_tr_i) * 0.82))
+            es_mask = np.zeros(len(X_tr_i), dtype=bool)
+            es_mask[es_cut:] = True
+            tr_X.append(X_tr_i)
+            tr_y.append(y_tr_i)
+            tr_r.append(r_tr_i)
+            tr_es.append(es_mask)
+            va_slice = X_va_i
+            va_X.append(va_slice)
+            va_y.append(y_va_i)
+            va_r.append(r_va_i)
+        else:
+            split = int(len(X) * 0.75)
+            embargo = min(12, max(2, len(X) // 20))
+            tr_end = max(10, split - embargo)
+            es_cut = max(6, int(tr_end * 0.82))
+            es_mask = np.zeros(tr_end, dtype=bool)
+            es_mask[es_cut:] = True
 
-        tr_X.append(X.iloc[:tr_end])
-        tr_y.append(y[:tr_end])
-        tr_r.append(r[:tr_end])
-        tr_es.append(es_mask)
+            tr_X.append(X.iloc[:tr_end])
+            tr_y.append(y[:tr_end])
+            tr_r.append(r[:tr_end])
+            tr_es.append(es_mask)
 
-        va_slice = X.iloc[split:]
-        va_X.append(va_slice)
-        va_y.append(y[split:])
-        va_r.append(r[split:])
+            va_slice = X.iloc[split:]
+            va_X.append(va_slice)
+            va_y.append(y[split:])
+            va_r.append(r[split:])
+
         # Recover exact hour 0..23 cleanly from hour_sin/hour_cos
         angles = np.arctan2(va_slice["hour_sin"].to_numpy(), va_slice["hour_cos"].to_numpy())
         hrs = (np.floor((angles % (2.0 * math.pi)) * 24.0 / (2.0 * math.pi) + 1e-9).astype(np.int64)) % 24
@@ -798,6 +882,8 @@ def export_trees_to_mqh(
         "#define __AURAQUANT_TRAINED_AI_MQH__",
         "",
         f'#define AQ_AI_TRAINED_AT      "{stats["trained_at_iso"]}"',
+        f'#define AQ_AI_CUTOFF_DATE     "{stats.get("cutoff_date", "rolling_75_25")}"',
+        f"#define AQ_AI_LABEL_TP_R      {float(stats.get('label_tp_r', 1.50)):.2f}",
         f"#define AQ_AI_TRAIN_SAMPLES   {stats['train_samples']}",
         f"#define AQ_AI_OOS_SAMPLES     {stats['val_samples']}",
         f"#define AQ_AI_OOS_RAW_WR      {stats['oos_raw_winrate']:.4f}",
@@ -855,11 +941,23 @@ def train_and_export_mt5_ai(
     pairs: list[tuple[str, str]] | None = None,
     bars_per_pair: int = 10000,
     allow_network: bool = True,
+    tp_r: float = 1.50,
+    horizon: int = 48,
+    cutoff_date: str | None = None,
+    embargo_hours: float = 24.0,
 ) -> dict[str, Any]:
     if lgb is None:
         raise RuntimeError("lightgbm is required to train MT5 AI model")
 
-    ds = build_mt5_meta_dataset(pairs=pairs, bars_per_pair=bars_per_pair, allow_network=allow_network)
+    ds = build_mt5_meta_dataset(
+        pairs=pairs,
+        bars_per_pair=bars_per_pair,
+        allow_network=allow_network,
+        tp_r=tp_r,
+        horizon=horizon,
+        cutoff_date=cutoff_date,
+        embargo_hours=embargo_hours,
+    )
 
     min_child = min(55, max(10, len(ds.X_train) // 15))
     seeds = [42, 101, 777, 2026, 9001]
@@ -967,6 +1065,9 @@ def train_and_export_mt5_ai(
 
     stats: dict[str, Any] = {
         "trained_at_iso": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+        "cutoff_date": cutoff_date or "rolling_75_25",
+        "label_tp_r": float(tp_r),
+        "label_horizon": int(horizon),
         "data_sources": ds.data_sources,
         "train_samples": int(len(ds.X_train)),
         "val_samples": int(len(ds.X_val)),

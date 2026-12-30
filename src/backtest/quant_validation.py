@@ -85,7 +85,7 @@ class MonteCarloResult:
     p99_max_dd_pct: float
 
 
-def simulate_exit_modes_on_bars(
+def simulate_exit_modes_detailed_on_bars(
     *,
     direction: int,
     entry: float,
@@ -98,8 +98,8 @@ def simulate_exit_modes_on_bars(
     atr14: np.ndarray,
     start_idx: int,
     horizon: int = 48,
-) -> dict[str, float]:
-    """Simulate Baseline (fixed SL/TP), Simple BE (1.0R), and 5-Step Lock on identical OHLC bars.
+) -> dict[str, tuple[float, int]]:
+    """Simulate Baseline, Simple BE, and 5-Step Lock returning (r_outcome, exit_bar_idx) per mode.
 
     Strictly conservative intrabar ordering: if a bar touches current SL and TP/milestone in the
     same candle, SL is evaluated BEFORE advancing SL or hitting TP.
@@ -107,13 +107,17 @@ def simulate_exit_modes_on_bars(
     n = len(closes)
     end_idx = min(n - 1, start_idx + horizon)
     if end_idx <= start_idx or sl_dist <= 0.0:
-        return {"baseline": 0.0, "simple_be": 0.0, "step_lock_5": 0.0}
+        return {
+            "baseline": (0.0, start_idx),
+            "simple_be": (0.0, start_idx),
+            "step_lock_5": (0.0, start_idx),
+        }
 
     fill = entry + 0.5 * spread if direction > 0 else entry - 0.5 * spread
     tp_dist = tp_r * sl_dist
     tp_px = fill + tp_dist if direction > 0 else fill - tp_dist
 
-    def _run(mode: str) -> float:
+    def _run(mode: str) -> tuple[float, int]:
         cur_sl = fill - sl_dist if direction > 0 else fill + sl_dist
         for j in range(start_idx + 1, end_idx + 1):
             hi = float(highs[j])
@@ -123,15 +127,15 @@ def simulate_exit_modes_on_bars(
             # 1. Conservative stop check first
             if direction > 0:
                 if lo <= cur_sl:
-                    return round((cur_sl - fill) / sl_dist, 4)
+                    return round((cur_sl - fill) / sl_dist, 4), j
                 if hi >= tp_px:
-                    return round(tp_r, 4)
+                    return round(tp_r, 4), j
                 fav_move = hi - fill
             else:
                 if hi >= cur_sl:
-                    return round((fill - cur_sl) / sl_dist, 4)
+                    return round((fill - cur_sl) / sl_dist, 4), j
                 if lo <= tp_px:
-                    return round(tp_r, 4)
+                    return round(tp_r, 4), j
                 fav_move = fill - lo
 
             r_peak = fav_move / sl_dist
@@ -145,7 +149,7 @@ def simulate_exit_modes_on_bars(
                     cur_sl = max(cur_sl, be_sl) if direction > 0 else min(cur_sl, be_sl)
                 continue
 
-            # 5-Step Profit-Trap SL Ladder matching AuraQuant v5.14/v5.15/v5.16
+            # 5-Step Profit-Trap SL Ladder matching AuraQuant v5.14/v5.15/v5.16/v5.17
             cands: list[float] = []
             if r_peak >= 0.55 - eps:
                 cands.append(fill - 0.45 * sl_dist if direction > 0 else fill + 0.45 * sl_dist)
@@ -172,13 +176,44 @@ def simulate_exit_modes_on_bars(
                         cur_sl = cand
 
         final_r = ((float(closes[end_idx]) - fill) if direction > 0 else (fill - float(closes[end_idx]))) / sl_dist
-        return round(float(final_r), 4)
+        return round(float(final_r), 4), end_idx
 
     return {
         "baseline": _run("baseline"),
         "simple_be": _run("simple_be"),
         "step_lock_5": _run("step_lock_5"),
     }
+
+
+def simulate_exit_modes_on_bars(
+    *,
+    direction: int,
+    entry: float,
+    sl_dist: float,
+    tp_r: float,
+    spread: float,
+    highs: np.ndarray,
+    lows: np.ndarray,
+    closes: np.ndarray,
+    atr14: np.ndarray,
+    start_idx: int,
+    horizon: int = 48,
+) -> dict[str, float]:
+    """Simulate Baseline, Simple BE (1.0R), and 5-Step Lock on identical OHLC bars."""
+    detailed = simulate_exit_modes_detailed_on_bars(
+        direction=direction,
+        entry=entry,
+        sl_dist=sl_dist,
+        tp_r=tp_r,
+        spread=spread,
+        highs=highs,
+        lows=lows,
+        closes=closes,
+        atr14=atr14,
+        start_idx=start_idx,
+        horizon=horizon,
+    )
+    return {k: v[0] for k, v in detailed.items()}
 
 
 def extract_validation_frame_from_df(
@@ -393,7 +428,7 @@ def extract_validation_frame_from_df(
         dt = datetime.fromtimestamp(int(times[t]), tz=timezone.utc)
         hour_rad = 2.0 * math.pi * (dt.hour + dt.minute / 60.0) / 24.0
 
-        outcomes = simulate_exit_modes_on_bars(
+        outcomes = simulate_exit_modes_detailed_on_bars(
             direction=direction,
             entry=float(closes[t]),
             sl_dist=sl_dist,
@@ -414,10 +449,13 @@ def extract_validation_frame_from_df(
             "direction": direction,
             "pattern": pat_name,
             "hour_utc": int(dt.hour),
-            "y_win": 1 if outcomes["baseline"] > 0.0 else 0,
-            "r_baseline": outcomes["baseline"],
-            "r_simple_be": outcomes["simple_be"],
-            "r_step_lock_5": outcomes["step_lock_5"],
+            "y_win": 1 if outcomes["baseline"][0] > 0.0 else 0,
+            "r_baseline": outcomes["baseline"][0],
+            "r_simple_be": outcomes["simple_be"][0],
+            "r_step_lock_5": outcomes["step_lock_5"][0],
+            "exit_time_baseline": int(times[outcomes["baseline"][1]]),
+            "exit_time_simple_be": int(times[outcomes["simple_be"][1]]),
+            "exit_time_step_lock_5": int(times[outcomes["step_lock_5"][1]]),
         }
         feat_vals = [
             pat_conf, is_chart_pat, dual_aligned, is_sweep, pat_grp,
@@ -683,6 +721,57 @@ def run_monte_carlo_stress_test(
         p95_max_dd_pct=round(float(np.percentile(max_dds, 95)), 2),
         p99_max_dd_pct=round(float(np.percentile(max_dds, 99)), 2),
     )
+
+
+def filter_non_overlapping_trades(
+    oos_df: pd.DataFrame,
+    mode: str = "simple_be",
+    *,
+    cooldown_bars_after_loss: int = 0,
+    double_cooldown_on_streak: bool = True,
+    bar_seconds: int = 900,
+) -> pd.DataFrame:
+    """Enforce strict 1-position-per-symbol non-overlapping execution matching live MT5 behavior.
+
+    Uses each exit mode's own `exit_time_<mode>` so a new trade on the same symbol cannot open
+    until the active trade has closed (plus optional post-SL cooldown bars).
+    """
+    if oos_df.empty:
+        return oos_df.copy()
+
+    ordered = oos_df.sort_values("time", kind="mergesort").reset_index(drop=True)
+    exit_col = f"exit_time_{mode}"
+    r_col = f"r_{mode}"
+    if exit_col not in ordered.columns:
+        raise KeyError(f"Missing column {exit_col} in DataFrame")
+
+    has_sym = "symbol" in ordered.columns
+    busy_until: dict[str, int] = {}
+    loss_streak: dict[str, int] = {}
+    keep_idx: list[int] = []
+
+    for i, row in ordered.iterrows():
+        sym = str(row["symbol"]) if has_sym else "_DEFAULT"
+        t_open = int(row["time"])
+        if t_open < busy_until.get(sym, -1):
+            continue
+
+        keep_idx.append(i)
+        t_exit = max(t_open + bar_seconds, int(row[exit_col]))
+        r_val = float(row[r_col])
+
+        extra_cd = 0
+        if r_val < 0.0:
+            loss_streak[sym] = loss_streak.get(sym, 0) + 1
+            if cooldown_bars_after_loss > 0:
+                mult = 2 if (double_cooldown_on_streak and loss_streak[sym] >= 2) else 1
+                extra_cd = cooldown_bars_after_loss * mult * bar_seconds
+        elif r_val > 0.0:
+            loss_streak[sym] = 0
+
+        busy_until[sym] = t_exit + extra_cd
+
+    return ordered.iloc[keep_idx].reset_index(drop=True)
 
 
 def compare_exit_modes_ab(oos_df: pd.DataFrame) -> dict[str, ExitModeMetrics]:

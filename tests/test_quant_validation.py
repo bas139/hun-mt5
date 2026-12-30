@@ -12,6 +12,7 @@ from mt5_heartbeat_watchdog import check_heartbeats
 from src.backtest.quant_validation import (
     compare_exit_modes_ab,
     evaluate_gemini_ab_csv,
+    filter_non_overlapping_trades,
     run_monte_carlo_stress_test,
     run_rolling_walk_forward,
     simulate_exit_modes_on_bars,
@@ -281,4 +282,25 @@ def test_mt5_indicator_formulas_match_metaquotes_reference() -> None:
     assert np.isfinite(got_adx).all() and np.isfinite(got_pdi).all() and np.isfinite(got_mdi).all()
     assert float(np.min(got_adx[50:])) >= 0.0 and float(np.max(got_adx[50:])) <= 100.0
     assert float(np.min(got_rsi[50:])) >= 0.0 and float(np.max(got_rsi[50:])) <= 100.0
+
+
+def test_filter_non_overlapping_trades_and_loss_cooldown() -> None:
+    """Verify overlapping signals are skipped until active trade exits (plus loss cooldown)."""
+    # Bar spacing = 900s (M15)
+    df = pd.DataFrame(
+        {
+            "symbol": ["XAUUSDc"] * 5,
+            "time": [0, 900, 2700, 3600, 6300],
+            "r_simple_be": [-1.0, 1.5, 1.5, 1.5, 1.5],
+            "exit_time_simple_be": [2700, 3600, 4500, 5400, 7200],
+        }
+    )
+    # Without cooldown: trade 0 runs 0..2700 -> skips t=900, accepts t=2700 (runs 2700..4500) -> skips t=3600, accepts t=6300
+    no_cd = filter_non_overlapping_trades(df, mode="simple_be", cooldown_bars_after_loss=0, bar_seconds=900)
+    assert list(no_cd["time"]) == [0, 2700, 6300]
+
+    # With 3-bar cooldown after loss (2700s): trade 0 loses at 2700 -> blocked until 2700 + 2700 = 5400 -> skips 900, 2700, 3600; accepts 6300
+    with_cd = filter_non_overlapping_trades(df, mode="simple_be", cooldown_bars_after_loss=3, bar_seconds=900)
+    assert list(with_cd["time"]) == [0, 6300]
+
 
