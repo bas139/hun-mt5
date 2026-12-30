@@ -1,0 +1,39 @@
+; AuraQuant Gold Dobby Scalper v1.10 — M5 High-Frequency Relick RSI(10) ATR-Adaptive Martingale Grid
+; Attach to: XAUUSD / XAUUSDm (Timeframe: M5) on a USD DEMO Account ($300 - $1,000+)
+; 14-Month Strict Train vs Blind OOS Validation (80,000 real M5 bars):
+;   Train (2025-11..2026-06): 400 baskets (2.0/day) | WR 92.8% | PF 1.37 | Net +$753.3 | MaxDD $246.8
+;   Blind OOS (2026-07..12):  291 baskets (1.9/day) | WR 90.4% | PF 1.02 | Net +$29.2  | MaxDD $228.1
+InpBotMode=0
+InpAllowLiveAccount=false
+InpMagicNumber=202694
+InpMaxSpreadPoints=400
+InpSlippagePoints=50
+InpRsiPeriod=10
+InpRsiBuyLevel=38.0
+InpRsiSellLevel=62.0
+InpUseRsiHook=true
+InpTrendEmaPeriod=200
+InpMacroEmaPeriod=600
+InpMaxAtrPrice=0.0
+InpMaxAtrPercent=0.22
+InpBaseLot=0.01
+InpMartingaleMult=2.0
+InpMaxGridLevels=4
+InpAddOnNewBarOnly=true
+InpUseAtrAdaptive=true
+InpGridStepAtrMult=1.0
+InpL1TpAtrMult=4.0
+InpL1TrailStartAtr=1.8
+InpL1TrailDistAtr=1.0
+InpRecTpAtrMult=0.45
+InpHardSlAtrMult=12.0
+InpGridSessionStart=7
+InpGridSessionEnd=19
+InpMaxSlPerDay=1
+InpSkipMonday=true
+InpUseUsdNewsFilter=true
+InpNewsBeforeMin=60
+InpNewsAfterMin=60
+InpManualPause=false
+InpShowHud=true
+InpPushNotify=true

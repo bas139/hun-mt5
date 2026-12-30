@@ -1,4 +1,4 @@
-; AuraQuant Gold Dobby Scalper — Mode 1: Relick RSI(14) Martingale Grid (M15 Demo)
+; AuraQuant Gold Dobby Scalper v1.10 — Mode 1: Relick RSI(14) Martingale Grid (M15 Demo)
 ; Attach to: XAUUSD / XAUUSDm (Timeframe: M15) on a USD DEMO Account ($200 - $1,000+)
 ; 10-Month Exness Gold Validation: 91.2% WR | PF 1.32 | Net +$248.1 (0.01 base) | Worst Day -$55
 InpBotMode=0
@@ -11,17 +11,22 @@ InpRsiBuyLevel=38.0
 InpRsiSellLevel=62.0
 InpUseRsiHook=true
 InpTrendEmaPeriod=200
+InpMacroEmaPeriod=0
 InpMaxAtrPrice=11.0
+InpMaxAtrPercent=0.0
 InpBaseLot=0.01
 InpMartingaleMult=2.0
 InpMaxGridLevels=4
-InpGridStepPrice=5.0
 InpAddOnNewBarOnly=true
+InpUseAtrAdaptive=false
+InpGridStepPrice=5.0
 InpL1TakeProfitAcc=18.0
 InpL1TrailStartAcc=8.0
 InpL1TrailDistAcc=3.5
 InpRecoveryTpAcc=2.0
 InpHardBasketSlAcc=55.0
+InpGridSessionStart=0
+InpGridSessionEnd=23
 InpMaxSlPerDay=1
 InpSkipMonday=true
 InpUseUsdNewsFilter=true
