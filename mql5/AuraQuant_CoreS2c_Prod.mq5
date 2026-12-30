@@ -74,10 +74,14 @@ datetime g_lastHeartbeatTs       = 0;
 int      g_hardRejectCount       = 0;
 int      g_executedCount         = 0;
 int      g_marketClosedEodCount  = 0;
-string   g_hudBoxLine            = "Asian Box: รอข้อมูล...";
-string   g_hudTrendLine          = "H1 Trend: -";
-string   g_hudStatusLine         = "Status: พร้อมทำงาน";
-string   g_hudPosLine            = "Position: ว่าง (0/1)";
+string   g_hudBoxLine            = "กรอบเช้า (07:00-13:45): กำลังรอข้อมูล...";
+color    g_hudBoxColor           = C'185,205,215';
+string   g_hudTrendLine          = "เทรนด์หลัก (H1): รอคำนวณ...";
+color    g_hudTrendColor         = C'210,220,235';
+string   g_hudStatusLine         = "สถานะ: พร้อมทำงาน";
+color    g_hudStatusColor        = C'200,210,225';
+string   g_hudPosLine            = "ออเดอร์ตอนนี้: ว่าง (0/1 ไม้)";
+color    g_hudPosColor           = C'160,225,180';
 
 //+------------------------------------------------------------------+
 //| Helper Utilities                                                 |
@@ -543,7 +547,7 @@ bool ComputeAsianBoxForDay(long targetDay, double &outHi, double &outLo, int &ou
 }
 
 //+------------------------------------------------------------------+
-//| Compact Minimal HUD (Chart Only — Skipped in Headless Tester)    |
+//| Compact Minimal HUD (Clean Thai Tahoma Typography, Zero Clipping)|
 //+------------------------------------------------------------------+
 void SetHudLabel(const string name, int x, int y, const string text, color clr, int fontSize = 9)
 {
@@ -553,8 +557,8 @@ void SetHudLabel(const string name, int x, int y, const string text, color clr, 
       ObjectSetInteger(0, name, OBJPROP_CORNER, CORNER_LEFT_UPPER);
       ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
       ObjectSetInteger(0, name, OBJPROP_HIDDEN, true);
-      ObjectSetString(0, name, OBJPROP_FONT, "Consolas");
    }
+   ObjectSetString(0, name, OBJPROP_FONT, "Tahoma");
    ObjectSetInteger(0, name, OBJPROP_XDISTANCE, x);
    ObjectSetInteger(0, name, OBJPROP_YDISTANCE, y);
    ObjectSetInteger(0, name, OBJPROP_FONTSIZE, fontSize);
@@ -566,35 +570,63 @@ void UpdateCompactHud()
 {
    if(!InpShowHud || (g_isTester && !g_isVisual)) return;
 
+   int boxX = 14;
+   int boxY = 30;
+   int boxW = 510;
+   int boxH = 186;
+
    string bg = "AQ_S2C_HUD_BG";
    if(ObjectFind(0, bg) < 0)
    {
       ObjectCreate(0, bg, OBJ_RECTANGLE_LABEL, 0, 0, 0);
       ObjectSetInteger(0, bg, OBJPROP_CORNER, CORNER_LEFT_UPPER);
-      ObjectSetInteger(0, bg, OBJPROP_XDISTANCE, 12);
-      ObjectSetInteger(0, bg, OBJPROP_YDISTANCE, 18);
-      ObjectSetInteger(0, bg, OBJPROP_XSIZE, 380);
-      ObjectSetInteger(0, bg, OBJPROP_YSIZE, 118);
-      ObjectSetInteger(0, bg, OBJPROP_BGCOLOR, C'18,22,28');
-      ObjectSetInteger(0, bg, OBJPROP_BORDER_COLOR, C'55,65,81');
       ObjectSetInteger(0, bg, OBJPROP_BORDER_TYPE, BORDER_FLAT);
       ObjectSetInteger(0, bg, OBJPROP_SELECTABLE, false);
       ObjectSetInteger(0, bg, OBJPROP_HIDDEN, true);
    }
+   ObjectSetInteger(0, bg, OBJPROP_XDISTANCE, boxX);
+   ObjectSetInteger(0, bg, OBJPROP_YDISTANCE, boxY);
+   ObjectSetInteger(0, bg, OBJPROP_XSIZE, boxW);
+   ObjectSetInteger(0, bg, OBJPROP_YSIZE, boxH);
+   ObjectSetInteger(0, bg, OBJPROP_BGCOLOR, C'16,20,27');
+   ObjectSetInteger(0, bg, OBJPROP_BORDER_COLOR, C'65,78,96');
 
-   string modeTag = InpUseChandelierTrail ? "S2c2 (Trail+EOD)" : "S2c1 (EOD Only)";
+   string sep = "AQ_S2C_HUD_SEP";
+   if(ObjectFind(0, sep) < 0)
+   {
+      ObjectCreate(0, sep, OBJ_RECTANGLE_LABEL, 0, 0, 0);
+      ObjectSetInteger(0, sep, OBJPROP_CORNER, CORNER_LEFT_UPPER);
+      ObjectSetInteger(0, sep, OBJPROP_BORDER_TYPE, BORDER_FLAT);
+      ObjectSetInteger(0, sep, OBJPROP_SELECTABLE, false);
+      ObjectSetInteger(0, sep, OBJPROP_HIDDEN, true);
+   }
+   ObjectSetInteger(0, sep, OBJPROP_XDISTANCE, boxX + 12);
+   ObjectSetInteger(0, sep, OBJPROP_YDISTANCE, boxY + 34);
+   ObjectSetInteger(0, sep, OBJPROP_XSIZE, boxW - 24);
+   ObjectSetInteger(0, sep, OBJPROP_YSIZE, 1);
+   ObjectSetInteger(0, sep, OBJPROP_BGCOLOR, C'50,62,78');
+   ObjectSetInteger(0, sep, OBJPROP_BORDER_COLOR, C'50,62,78');
+
+   string modeTag = InpUseChandelierTrail ? "S2c2 (Trail + EOD)" : "S2c1 (EOD ล้วน)";
    string liveTag = (AccountInfoInteger(ACCOUNT_TRADE_MODE) == ACCOUNT_TRADE_MODE_REAL)
-                    ? (InpAllowLiveAccount ? "LIVE" : "LIVE-BLOCKED")
+                    ? (InpAllowLiveAccount ? "LIVE ทำงานจริง" : "LIVE ถูกบล็อก")
                     : "DEMO";
+   color titleClr = (AccountInfoInteger(ACCOUNT_TRADE_MODE) == ACCOUNT_TRADE_MODE_REAL && !InpAllowLiveAccount)
+                    ? C'248,113,113' : C'245,196,81';
 
-   SetHudLabel("AQ_S2C_HUD_L0", 22, 26, StringFormat("AuraQuant %s | %s M15 [%s]", modeTag, _Symbol, liveTag), C'245,196,81', 10);
-   SetHudLabel("AQ_S2C_HUD_L1", 22, 46, g_hudTrendLine,  C'210,220,235', 9);
-   SetHudLabel("AQ_S2C_HUD_L2", 22, 62, g_hudBoxLine,    C'180,210,200', 9);
-   SetHudLabel("AQ_S2C_HUD_L3", 22, 78, g_hudPosLine,    C'160,225,180', 9);
-   SetHudLabel("AQ_S2C_HUD_L4", 22, 94, g_hudStatusLine, C'185,195,210', 9);
-   SetHudLabel("AQ_S2C_HUD_L5", 22, 110, StringFormat("Eq: %.2f | Risk: %.2f%% (MaxLot %.2f) | Rej: %d",
-                                                      AccountInfoDouble(ACCOUNT_EQUITY), InpRiskPercent, InpMaxLotSize, g_hardRejectCount),
-               C'150,165,185', 8);
+   string curUnit = AccountInfoString(ACCOUNT_CURRENCY);
+   if(StringLen(curUnit) == 0) curUnit = "USC";
+
+   int tx = boxX + 14;
+   SetHudLabel("AQ_S2C_HUD_L0", tx, boxY + 10,  StringFormat("AuraQuant %s  |  %s M15  [%s]", modeTag, _Symbol, liveTag), titleClr, 10);
+   SetHudLabel("AQ_S2C_HUD_L1", tx, boxY + 44,  g_hudTrendLine,  g_hudTrendColor,  9);
+   SetHudLabel("AQ_S2C_HUD_L2", tx, boxY + 70,  g_hudBoxLine,    g_hudBoxColor,    9);
+   SetHudLabel("AQ_S2C_HUD_L3", tx, boxY + 96,  g_hudPosLine,    g_hudPosColor,    9);
+   SetHudLabel("AQ_S2C_HUD_L4", tx, boxY + 122, g_hudStatusLine, g_hudStatusColor, 9);
+   SetHudLabel("AQ_S2C_HUD_L5", tx, boxY + 150, StringFormat("พอร์ต: %.2f %s  |  ความเสี่ยง: %.2f%% (Max %.2f lot)  |  ข้าม SL กว้าง: %d",
+                                                             AccountInfoDouble(ACCOUNT_EQUITY), curUnit, InpRiskPercent, InpMaxLotSize, g_hardRejectCount),
+               C'148,163,184', 8);
+   ChartRedraw(0);
 }
 
 void ClearHudObjects()
@@ -650,6 +682,7 @@ int OnInit()
 
    if(!g_isTester)
    {
+      ClearHudObjects();
       EventSetTimer(60);
       WriteHeartbeatFile();
       UpdateCompactHud();
@@ -717,7 +750,8 @@ void OnTradeTransaction(const MqlTradeTransaction &trans, const MqlTradeRequest 
             g_marketClosedAlertSent = false;
             g_slClosedAlertSent     = false;
             g_nextCloseRetryTs      = 0;
-            g_hudPosLine            = "Position: ว่าง (0/1)";
+            g_hudPosLine            = "ออเดอร์ตอนนี้: ว่าง (0/1 ไม้)";
+            g_hudPosColor           = C'148,197,235';
             SaveRuntimeState();
             UpdateCompactHud();
          }
@@ -743,7 +777,8 @@ void ManageOpenPositionOnNewBar(const MqlRates &bar1, double atr1)
          g_marketClosedAlertSent = false;
          SaveRuntimeState();
       }
-      g_hudPosLine = "Position: ว่าง (0/1)";
+      g_hudPosLine  = "ออเดอร์ตอนนี้: ว่าง (0/1 ไม้)";
+      g_hudPosColor = C'148,197,235';
       return;
    }
    if(!PositionSelectByTicket(tk)) return;
@@ -772,7 +807,8 @@ void ManageOpenPositionOnNewBar(const MqlRates &bar1, double atr1)
    {
       string why = isEod ? "EOD 20:45" : (isMaxHold ? "MaxHold 64B" : "Pending EOD");
       TryClosePositionSafe(tk, why, bar1.time);
-      g_hudPosLine = StringFormat("Position: %s #%I64u (%s)", (dir > 0 ? "BUY" : "SELL"), tk, g_pendingEodClose ? "รอตลาดเปิดปิดไม้" : "ปิดแล้ว");
+      g_hudPosLine  = StringFormat("ออเดอร์: %s #%I64u (%s)", (dir > 0 ? "BUY" : "SELL"), tk, g_pendingEodClose ? "รอตลาดเปิดเพื่อปิดไม้" : "ปิดจบวันแล้ว");
+      g_hudPosColor = g_pendingEodClose ? C'251,191,36' : C'148,197,235';
       return;
    }
 
@@ -781,8 +817,9 @@ void ManageOpenPositionOnNewBar(const MqlRates &bar1, double atr1)
    if(fav > g_posPeakFav) g_posPeakFav = fav;
    double rPeak = g_posPeakFav / MathMax(g_posInitSlDist, 1e-9);
    double curR  = ((dir > 0) ? (bar1.close - openPx) : (openPx - bar1.close)) / MathMax(g_posInitSlDist, 1e-9);
-   g_hudPosLine = StringFormat("Pos: %s | Now %+.2fR | Peak %+.2fR | SL %.2f",
-                               (dir > 0 ? "BUY" : "SELL"), curR, rPeak, curSl);
+   g_hudPosLine  = StringFormat("ถือ %s | ตอนนี้ %+.2fR | สูงสุด %+.2fR | SL %.1f",
+                                (dir > 0 ? "BUY" : "SELL"), curR, rPeak, curSl);
+   g_hudPosColor = (curR >= 0.0) ? C'74,222,128' : C'248,113,113';
 
    if(InpUseChandelierTrail && rPeak >= InpTrailStartR - 1e-9)
    {
@@ -853,8 +890,9 @@ void OnTick()
    if(a14 <= 0.0 || ha <= 0.0 || !MathIsValidNumber(a14) || !MathIsValidNumber(ha))
       return;
 
-   string h1DirStr = (h1Ema20[0] > h1Ema50[0]) ? "UP" : ((h1Ema20[0] < h1Ema50[0]) ? "DOWN" : "FLAT");
-   g_hudTrendLine = StringFormat("H1 Trend: %s | H1 ATR: %.2f | M15 ATR: %.2f", h1DirStr, ha, a14);
+   string h1DirStr = (h1Ema20[0] > h1Ema50[0]) ? "ขาขึ้น (UP)" : ((h1Ema20[0] < h1Ema50[0]) ? "ขาลง (DOWN)" : "ไซด์เวย์");
+   g_hudTrendLine  = StringFormat("เทรนด์หลัก (H1): %s  |  ATR: H1 %.1f / M15 %.1f", h1DirStr, ha, a14);
+   g_hudTrendColor = (h1Ema20[0] > h1Ema50[0]) ? C'74,222,128' : ((h1Ema20[0] < h1Ema50[0]) ? C'251,146,146' : C'203,213,225');
 
    // 1. Manage open position strictly on closed bar1 (EOD Flat + OnNewBar Chandelier Trail)
    ManageOpenPositionOnNewBar(bar1, a14);
@@ -862,13 +900,15 @@ void OnTick()
    // 2. Demo-First Live Account Safety Gate (never blocks Strategy Tester!)
    if(!g_isTester && !InpAllowLiveAccount && AccountInfoInteger(ACCOUNT_TRADE_MODE) == ACCOUNT_TRADE_MODE_REAL)
    {
-      g_hudStatusLine = "Status: บล็อกบัญชีจริง (ตั้ง InpAllowLiveAccount=true)";
+      g_hudStatusLine  = "สถานะ: บล็อกบัญชีจริง (ตั้ง InpAllowLiveAccount = true)";
+      g_hudStatusColor = C'248,113,113';
       UpdateCompactHud();
       return;
    }
    if(!g_isTester && (TerminalInfoInteger(TERMINAL_TRADE_ALLOWED) == 0 || MQLInfoInteger(MQL_TRADE_ALLOWED) == 0))
    {
-      g_hudStatusLine = "Status: ปุ่ม Algo Trading ปิดอยู่";
+      g_hudStatusLine  = "สถานะ: ปุ่ม Algo Trading ใน MT5 ปิดอยู่";
+      g_hudStatusColor = C'248,113,113';
       UpdateCompactHud();
       return;
    }
@@ -882,16 +922,25 @@ void OnTick()
    bool boxWidthOk = (boxReady && boxW >= InpMinBoxH1Atr * ha && boxW <= InpMaxBoxH1Atr * ha);
 
    if(boxReady)
-      g_hudBoxLine = StringFormat("Box(00-06): %.1f-%.1f (W %.1f = %.2fx H1ATR %s)",
-                                  boxLo, boxHi, boxW, boxW / ha, (boxWidthOk ? "OK" : "SKIP"));
+   {
+      double ratio = boxW / ha;
+      string boxTag = boxWidthOk ? "ผ่านเกณฑ์" : ((ratio > InpMaxBoxH1Atr) ? "กว้างเกินเกณฑ์" : "แคบเกินเกณฑ์");
+      g_hudBoxLine  = StringFormat("กรอบเช้า (07:00-13:45): %.1f - %.1f  (กว้าง %.1f = %.2fx | %s)",
+                                   boxLo, boxHi, boxW, ratio, boxTag);
+      g_hudBoxColor = boxWidthOk ? C'74,222,128' : C'251,191,36';
+   }
    else
-      g_hudBoxLine = StringFormat("Box(00-06): กำลังเก็บแท่ง (%d/%d)", boxCnt, InpMinAsianBars);
+   {
+      g_hudBoxLine  = StringFormat("กรอบเช้า (07:00-13:45): กำลังเก็บข้อมูล (%d/%d แท่ง)", boxCnt, InpMinAsianBars);
+      g_hudBoxColor = C'185,205,215';
+   }
 
    // 4. Strict Non-Overlapping & 1 Trade Per UTC Day
    ulong activeTk = 0;
    if(HasOurPosition(activeTk))
    {
-      g_hudStatusLine = "Status: ถือออเดอร์ (รอ Trail / EOD 20:45)";
+      g_hudStatusLine  = "สถานะ: กำลังคุมออเดอร์ (Trail 2.5 ATR / ปิดจบวัน 03:45 ไทย)";
+      g_hudStatusColor = C'74,222,128';
       UpdateCompactHud();
       return;
    }
@@ -905,19 +954,22 @@ void OnTick()
    TimeToStruct(bar1.time, dt);
    if(dt.hour < InpEntryStartHour || dt.hour > InpEntryEndHour)
    {
-      g_hudStatusLine = StringFormat("Status: นอกเวลาเข้า (%02d:00, เทรด 07-15 UTC)", dt.hour);
+      g_hudStatusLine  = "สถานะ: นอกเวลาเข้าเทรด (เปิดรับไม้ 14:00 - 22:45 น. ไทย)";
+      g_hudStatusColor = C'185,195,210';
       UpdateCompactHud();
       return;
    }
    if(curDay == g_lastTradedDay)
    {
-      g_hudStatusLine = "Status: เทรดครบ 1 ไม้ของวันนี้แล้ว";
+      g_hudStatusLine  = "สถานะ: เทรดครบโควตา 1 ไม้ของวันนี้แล้ว (รอพรุ่งนี้)";
+      g_hudStatusColor = C'148,197,235';
       UpdateCompactHud();
       return;
    }
    if(!boxWidthOk)
    {
-      g_hudStatusLine = "Status: กรอบเอเชียไม่อยู่ในเกณฑ์ 0.6-2.5x H1ATR";
+      g_hudStatusLine  = "สถานะ: ข้ามวันนี้ (กรอบเช้าไม่เข้าเกณฑ์ 0.6 - 2.5x H1 ATR)";
+      g_hudStatusColor = C'251,191,36';
       UpdateCompactHud();
       return;
    }
@@ -932,7 +984,10 @@ void OnTick()
 
    if(direction == 0)
    {
-      g_hudStatusLine = "Status: รอปิดทะลุกรอบเอเชียตามเทรนด์ H1";
+      g_hudStatusLine  = (h1Ema20[0] > h1Ema50[0])
+                         ? StringFormat("สถานะ: รอแท่ง M15 ปิดทะลุบน > %.1f เพื่อ BUY", boxHi)
+                         : StringFormat("สถานะ: รอแท่ง M15 ปิดทะลุล่าง < %.1f เพื่อ SELL", boxLo);
+      g_hudStatusColor = C'148,197,235';
       UpdateCompactHud();
       return;
    }
@@ -954,7 +1009,8 @@ void OnTick()
                                       (direction > 0 ? "BUY" : "SELL"),
                                       slDist, actualRiskPct, InpRiskPercent * InpMaxRiskOvershootMult);
          if(InpLogParityEvents) Print(rejMsg);
-         g_hudStatusLine = StringFormat("Hard-Reject: SL กว้าง (Risk %.2f%% > %.2f%%)", actualRiskPct, InpRiskPercent * InpMaxRiskOvershootMult);
+         g_hudStatusLine  = StringFormat("สถานะ: ข้ามไม้ (SL กว้าง เสี่ยง %.2f%% เกินลิมิต %.2f%%)", actualRiskPct, InpRiskPercent * InpMaxRiskOvershootMult);
+         g_hudStatusColor = C'251,191,36';
          NotifyPush(StringFormat("AQ S2c2 SKIP %s: Hard-Reject (SL %.1f, Risk %.2f%% > %.2f%%)",
                                  _Symbol, slDist, actualRiskPct, InpRiskPercent * InpMaxRiskOvershootMult));
       }
@@ -964,7 +1020,8 @@ void OnTick()
 
    if(!IsTradeSessionOpenNow())
    {
-      g_hudStatusLine = "Status: ตลาดปิด (งดเปิดไม้)";
+      g_hudStatusLine  = "สถานะ: ตลาดปิดทำการ (งดเปิดออเดอร์)";
+      g_hudStatusColor = C'251,191,36';
       UpdateCompactHud();
       return;
    }
@@ -1002,12 +1059,14 @@ void OnTick()
 
       NotifyPush(StringFormat("AQ %s OPEN %s %s %.2f @ %.2f | SL %.2f (Risk %.2f%%)",
                               tag, _Symbol, (direction > 0 ? "BUY" : "SELL"), lot, entryPx, slPx, actualRiskPct));
-      g_hudStatusLine = StringFormat("Status: เปิด %s %.2f lot (Risk %.2f%%)", (direction > 0 ? "BUY" : "SELL"), lot, actualRiskPct);
+      g_hudStatusLine  = StringFormat("สถานะ: เปิดไม้ %s %.2f lot แล้ว (เสี่ยง %.2f%%)", (direction > 0 ? "BUY" : "SELL"), lot, actualRiskPct);
+      g_hudStatusColor = C'74,222,128';
    }
    else
    {
       PrintFormat("AuraQuant S2c2 OPEN FAILED [%s]: rc=%u (%s)", _Symbol, g_trade.ResultRetcode(), g_trade.ResultRetcodeDescription());
-      g_hudStatusLine = StringFormat("Status: เปิดไม้ไม่สำเร็จ (rc=%u)", g_trade.ResultRetcode());
+      g_hudStatusLine  = StringFormat("สถานะ: เปิดไม้ไม่สำเร็จ (rc=%u)", g_trade.ResultRetcode());
+      g_hudStatusColor = C'248,113,113';
    }
    UpdateCompactHud();
 }
