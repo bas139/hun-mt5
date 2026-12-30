@@ -21,22 +21,36 @@ REPORT_PATH = Path(__file__).resolve().parent / "reports" / "quant_validation_re
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="AuraQuant Walk-Forward + Monte Carlo + A/B Validation")
+    parser.add_argument("--tf", type=str, default="M5", help="Timeframe to validate (e.g. M5, M15, H1)")
     parser.add_argument("--bars", type=int, default=8000, help="Historical bars per pair")
     parser.add_argument("--folds", type=int, default=5, help="Rolling Walk-Forward OOS folds")
     parser.add_argument("--embargo-hours", type=float, default=24.0, help="Purge gap between Train and Test (hours)")
     parser.add_argument("--mc-runs", type=int, default=3000, help="Monte Carlo resampling runs")
+    parser.add_argument(
+        "--mc-mode",
+        type=str,
+        default="baseline",
+        choices=["baseline", "simple_be", "step_lock_5", "best"],
+        help="Exit mode used for Monte Carlo stress test (default: baseline)",
+    )
     parser.add_argument("--risk-pct", type=float, default=0.50, help="Risk per trade (%) for Monte Carlo DD")
     parser.add_argument("--tp-r", type=float, default=1.50, help="Target R-multiple for A/B comparison")
     parser.add_argument("--ab-csv", type=Path, default=DEFAULT_AB_CSV, help="Path to aq_gemini_ab_log.csv")
+    parser.add_argument("--report", type=Path, default=None, help="Output markdown report path")
     args = parser.parse_args()
 
+    tf = args.tf.upper()
+    report_path = args.report or (
+        REPORT_PATH if tf == "M5" else REPORT_PATH.with_name(f"quant_validation_report_{tf}.md")
+    )
+
     pairs = [
-        ("XAUUSDc", "M5"),
-        ("EURUSDc", "M5"),
-        ("USDJPYc", "M5"),
-        ("AUDUSDc", "M5"),
+        ("XAUUSDc", tf),
+        ("EURUSDc", tf),
+        ("USDJPYc", tf),
+        ("AUDUSDc", tf),
     ]
-    print(f"Loading MT5 bars ({args.bars}/pair) for Walk-Forward + Monte Carlo + 3-Way Step-Lock A/B...")
+    print(f"Loading MT5 {tf} bars ({args.bars}/pair) for Walk-Forward + Monte Carlo + 3-Way Step-Lock A/B...")
     df, bars_cache, sources = load_live_mt5_validation_dataset(
         pairs,
         bars_per_pair=args.bars,
@@ -56,16 +70,17 @@ def main() -> None:
     )
     ab_res = compare_exit_modes_ab(oos_df)
     best_mode_key = max(ab_res.keys(), key=lambda k: ab_res[k].expectancy_r)
-    best_r = oos_df[f"r_{best_mode_key}"].to_numpy() if not oos_df.empty else []
+    mc_mode_key = best_mode_key if args.mc_mode == "best" else args.mc_mode
+    mc_r = oos_df[f"r_{mc_mode_key}"].to_numpy() if not oos_df.empty else []
 
-    mc_05 = run_monte_carlo_stress_test(best_r, n_runs=args.mc_runs, risk_pct=args.risk_pct)
-    mc_10 = run_monte_carlo_stress_test(best_r, n_runs=args.mc_runs, risk_pct=1.00)
+    mc_05 = run_monte_carlo_stress_test(mc_r, n_runs=args.mc_runs, risk_pct=args.risk_pct)
+    mc_10 = run_monte_carlo_stress_test(mc_r, n_runs=args.mc_runs, risk_pct=1.00)
     gem_ab = evaluate_gemini_ab_csv(args.ab_csv, bars_by_sym_tf=bars_cache)
 
     lines = [
-        f"# AuraQuant Quant Validation Report ({datetime.now().strftime('%Y-%m-%d %H:%M')})",
+        f"# AuraQuant Quant Validation Report — {tf} ({datetime.now().strftime('%Y-%m-%d %H:%M')})",
         "",
-        f"- **Dataset:** `{len(df):,}` causal samples (`{sources}`) | TP=`{args.tp_r:.2f}R` | Embargo=`{args.embargo_hours:.0f}h`",
+        f"- **Timeframe:** `{tf}` | **Dataset:** `{len(df):,}` causal samples (`{sources}`) | TP=`{args.tp_r:.2f}R` | Embargo=`{args.embargo_hours:.0f}h`",
         f"- **Total Concatenated OOS Trades:** `{len(oos_df)}` across `{len(folds)}` sequential rolling folds",
         "",
         "## 1. Rolling Walk-Forward (Purged Out-of-Sample Folds)",
@@ -99,7 +114,7 @@ def main() -> None:
 
     lines += [
         "",
-        f"## 3. Monte Carlo Stress Test ({args.mc_runs:,} runs | Slippage 0.02–0.08R | Drop 7.5% Winners)",
+        f"## 3. Monte Carlo Stress Test ({args.mc_runs:,} runs | Mode: `{mc_mode_key}` | Slippage 0.02–0.08R | Drop 7.5% Winners)",
         "| Risk / Trade | Prob(Profit) | Median Return | 5th Pct Return | Median Max DD | **95th Pct Max DD** | 99th Pct Max DD |",
         "| ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
         f"| {mc_05.risk_pct:.2f}% | {mc_05.prob_profit_pct:.1f}% | {mc_05.median_return_pct:+.2f}% | {mc_05.p05_return_pct:+.2f}% | {mc_05.median_max_dd_pct:.2f}% | **{mc_05.p95_max_dd_pct:.2f}%** | {mc_05.p99_max_dd_pct:.2f}% |",
@@ -123,10 +138,10 @@ def main() -> None:
         ]
 
     report_md = "\n".join(lines) + "\n"
-    REPORT_PATH.parent.mkdir(parents=True, exist_ok=True)
-    REPORT_PATH.write_text(report_md, encoding="utf-8")
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text(report_md, encoding="utf-8")
     print("\n" + report_md)
-    print(f"Saved report -> {REPORT_PATH}")
+    print(f"Saved report -> {report_path}")
 
 
 if __name__ == "__main__":
