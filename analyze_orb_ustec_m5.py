@@ -42,7 +42,7 @@ from src.backtest.core_strategies import (
     prepare_m15_market_arrays,
     run_s2_session_orb,
 )
-from src.ml.indicators import mt5_atr
+from src.ml.indicators import mt5_atr, mt5_ema
 
 NY_TZ = ZoneInfo("America/New_York")
 USTEC_TICKS_DIR = Path(r"C:\Users\Admin\AppData\Roaming\MetaQuotes\Terminal\Common\Files\aq_ticks_ustec")
@@ -95,6 +95,10 @@ class SimTrade:
     equity_after: float
     min_floating_eq: float
     trail_moves: int
+    body_ratio: float
+    h1_struct: str     # "HH/HL", "LH/LL", "Sideways" (strictly causal closed H1 swings L=2,R=2)
+    m15_struct: str    # "HH/HL", "LH/LL", "Sideways" (strictly causal closed M15 swings L=2,R=2)
+    h1_slope3: float   # (EMA50[1] - EMA50[4]) / H1_ATR14[1] on closed H1 bars
 
 
 class TickStore:
@@ -310,30 +314,109 @@ def audit_us_open_spread(store: TickStore) -> dict[str, float]:
     }
 
 
+STRUCT_LABELS = {1: "HH/HL", -1: "LH/LL", 0: "Sideways"}
+
+
+def classify_causal_swing_structure(
+    highs: np.ndarray,
+    lows: np.ndarray,
+    left: int = 2,
+    right: int = 2,
+) -> np.ndarray:
+    """Strictly causal market structure classifier using confirmed closed swings (L/R bars).
+
+    At closed bar index `c`, the newest pivot that can possibly be confirmed is `p = c - right`
+    using bars `[p - left .. p + right]` (all <= c -> ZERO lookahead).
+      - HH/HL (+1): last confirmed swing high > prior swing high AND last swing low > prior swing low
+      - LH/LL (-1): last confirmed swing high < prior swing high AND last swing low < prior swing low
+      - Sideways (0): mixed (HH/LL, LH/HL, equal, or <2 confirmed swings)
+    """
+    m = len(highs)
+    out = np.zeros(m, dtype=np.int8)
+    prev_sh = np.nan
+    last_sh = np.nan
+    prev_sl = np.nan
+    last_sl = np.nan
+
+    for c in range(left + right, m):
+        p = c - right
+        # Confirmed Swing High at p (strictly above all `right` closed bars after p)
+        ph = float(highs[p])
+        if ph >= float(np.max(highs[p - left : p])) and ph > float(np.max(highs[p + 1 : p + right + 1])):
+            prev_sh = last_sh
+            last_sh = ph
+        # Confirmed Swing Low at p (strictly below all `right` closed bars after p)
+        pl = float(lows[p])
+        if pl <= float(np.min(lows[p - left : p])) and pl < float(np.min(lows[p + 1 : p + right + 1])):
+            prev_sl = last_sl
+            last_sl = pl
+
+        if np.isfinite(prev_sh) and np.isfinite(last_sh) and np.isfinite(prev_sl) and np.isfinite(last_sl):
+            if last_sh > prev_sh and last_sl > prev_sl:
+                out[c] = 1
+            elif last_sh < prev_sh and last_sl < prev_sl:
+                out[c] = -1
+            else:
+                out[c] = 0
+    return out
+
+
 def prepare_m5_orb_arrays(
     m5: dict[str, np.ndarray],
     m15: dict[str, np.ndarray],
     h1: dict[str, np.ndarray],
 ) -> dict[str, Any]:
-    """Attach strictly causal H1_ATR(14), M15_ATR(14), and America/New_York DST metadata to M5 bars."""
+    """Attach strictly causal closed H1/M15 indicators (shift 1), swing structure, and NY DST metadata."""
     times = m5["time"]
     n = len(times)
 
     m15_atr_raw = mt5_atr(m15["high"], m15["low"], m15["close"], 14)
-    h1_atr_raw = mt5_atr(h1["high"], h1["low"], h1["close"], 14)
+    m15_struct_raw = classify_causal_swing_structure(m15["high"], m15["low"], left=2, right=2)
 
-    # Strictly causal closed bars at M5 bar1 close (times + 300):
+    h1_close_raw = h1["close"]
+    h1_atr_raw = mt5_atr(h1["high"], h1["low"], h1_close_raw, 14)
+    h1_ema50_raw = mt5_ema(h1_close_raw, 50)
+    h1_struct_raw = classify_causal_swing_structure(h1["high"], h1["low"], left=2, right=2)
+
+    # H1 Slope_3 = (EMA50[1] - EMA50[4]) / H1_ATR14[1] on strictly closed H1 bars
+    h1_slope3_raw = np.full(len(h1_close_raw), np.nan, dtype=np.float64)
+    for k in range(53, len(h1_close_raw)):
+        a_k = float(h1_atr_raw[k])
+        e1 = float(h1_ema50_raw[k])
+        e4 = float(h1_ema50_raw[k - 3])
+        if np.isfinite(a_k) and a_k > 0.0 and np.isfinite(e1) and np.isfinite(e4):
+            h1_slope3_raw[k] = (e1 - e4) / a_k
+
+    # Strictly causal closed M15 bar (`shift 1`) at M5 bar1 close (times + 300):
     # M15 bar closes at m15_time + 900 <= m5_time + 300
     idx_m15 = np.searchsorted(m15["time"] + 900, times + 300, side="right") - 1
     m15_atr = np.full(n, np.nan, dtype=np.float64)
+    m15_struct = np.zeros(n, dtype=np.int8)
     v15 = idx_m15 >= 15
+    assert bool(np.all(m15["time"][idx_m15[v15]] + 900 <= times[v15] + 300)), "M15 lookahead violation!"
     m15_atr[v15] = m15_atr_raw[idx_m15[v15]]
+    m15_struct[v15] = m15_struct_raw[idx_m15[v15]]
 
+    # Strictly causal closed H1 bar (`shift 1`) at M5 bar1 close (times + 300):
     # H1 bar closes at h1_time + 3600 <= m5_time + 300
     idx_h1 = np.searchsorted(h1["time"] + 3600, times + 300, side="right") - 1
     h1_atr = np.full(n, np.nan, dtype=np.float64)
+    h1_close = np.full(n, np.nan, dtype=np.float64)
+    h1_ema50 = np.full(n, np.nan, dtype=np.float64)
+    h1_slope3 = np.full(n, np.nan, dtype=np.float64)
+    h1_struct = np.zeros(n, dtype=np.int8)
     vh1 = idx_h1 >= 15
-    h1_atr[vh1] = h1_atr_raw[idx_h1[vh1]]
+    assert bool(np.all(h1["time"][idx_h1[vh1]] + 3600 <= times[vh1] + 300)), "H1 lookahead violation!"
+    vi_h1 = idx_h1[vh1]
+    h1_atr[vh1] = h1_atr_raw[vi_h1]
+    h1_close[vh1] = h1_close_raw[vi_h1]
+    h1_ema50[vh1] = h1_ema50_raw[vi_h1]
+    h1_slope3[vh1] = h1_slope3_raw[vi_h1]
+    h1_struct[vh1] = h1_struct_raw[vi_h1]
+
+    # Breakout bar BodyRatio = |close - open| / (high - low)
+    rng = m5["high"] - m5["low"]
+    body_ratio = np.where(rng > 1e-9, np.abs(m5["close"] - m5["open"]) / np.maximum(rng, 1e-9), 0.0)
 
     # America/New_York local timestamps with exact US DST handling
     ny_ord = np.empty(n, dtype=np.int32)
@@ -376,11 +459,17 @@ def prepare_m5_orb_arrays(
         "high": m5["high"],
         "low": m5["low"],
         "close": m5["close"],
+        "body_ratio": body_ratio,
         "first_fi": m5["first_fi"],
         "first_idx": m5["first_idx"],
         "first_msc": m5["first_msc"],
         "m15_atr14": m15_atr,
+        "m15_struct": m15_struct,
         "h1_atr14": h1_atr,
+        "h1_close": h1_close,
+        "h1_ema50": h1_ema50,
+        "h1_slope3": h1_slope3,
+        "h1_struct": h1_struct,
         "ny_ord": ny_ord,
         "ny_hour": ny_hour,
         "ny_min": ny_min,
@@ -412,17 +501,24 @@ def run_orb_ustec_m5(
     *,
     mode: str,  # "O1" (Fixed RR 2.0) or "O2" (Uncapped Trail 2.5 * M15_ATR14)
     delay_ms: int,
+    use_trend_filter: bool = False,
     trail_start_r: float = 1.0,
 ) -> tuple[list[SimTrade], dict[str, Any]]:
     times = arr["time"]
     highs = arr["high"]
     lows = arr["low"]
     closes = arr["close"]
+    body_ratios = arr["body_ratio"]
     first_fi = arr["first_fi"]
     first_idx = arr["first_idx"]
     first_msc = arr["first_msc"]
     m15_atr = arr["m15_atr14"]
+    m15_struct = arr["m15_struct"]
     h1_atr = arr["h1_atr14"]
+    h1_close = arr["h1_close"]
+    h1_ema50 = arr["h1_ema50"]
+    h1_slope3 = arr["h1_slope3"]
+    h1_struct = arr["h1_struct"]
     ny_ord = arr["ny_ord"]
     ny_hour = arr["ny_hour"]
     ny_min = arr["ny_min"]
@@ -432,7 +528,12 @@ def run_orb_ustec_m5(
     day_or: dict[int, tuple[float, float, int]] = arr["day_or"]
     n = len(times)
 
-    tag = "O1 (Fixed RR 2.0:1)" if mode == "O1" else f"O2 (Trail 2.5x M15 ATR, start={trail_start_r:.1f}R)"
+    prefix = "+Trend" if use_trend_filter else "Baseline"
+    tag = (
+        f"{prefix} O1 (RR 2.0:1)"
+        if mode == "O1"
+        else f"{prefix} O2 (Trail 2.5x M15 ATR)"
+    )
     balance = DEPOSIT_USC
     peak_eq = balance
     max_eq_dd_usc = 0.0
@@ -459,6 +560,10 @@ def run_orb_ustec_m5(
     pos_min_eq = float("inf")
     pos_scan_fi = 0
     pos_scan_idx = 0
+    pos_body_ratio = 0.0
+    pos_h1_struct = "Sideways"
+    pos_m15_struct = "Sideways"
+    pos_h1_slope3 = 0.0
 
     traded_days: set[int] = set()
     trades: list[SimTrade] = []
@@ -466,6 +571,7 @@ def run_orb_ustec_m5(
         "days_with_or6": 0,
         "days_or_filtered_narrow": 0,
         "days_or_filtered_wide": 0,
+        "trend_filter_reject": 0,
         "spread_reject": 0,
         "invalid_stops_delay": 0,
         "risk_overshoot_reject": 0,
@@ -521,6 +627,10 @@ def run_orb_ustec_m5(
                 equity_after=balance,
                 min_floating_eq=min_eq_final,
                 trail_moves=pos_trail_moves,
+                body_ratio=pos_body_ratio,
+                h1_struct=pos_h1_struct,
+                m15_struct=pos_m15_struct,
+                h1_slope3=pos_h1_slope3,
             )
         )
         pos_open = False
@@ -639,6 +749,22 @@ def run_orb_ustec_m5(
         if direction == 0:
             continue
 
+        # Optional Trend Filter (strictly closed H1 shift 1):
+        # BUY: close_H1 > EMA50[1] and Slope_3 > 0; SELL: close_H1 < EMA50[1] and Slope_3 < 0
+        hc1 = float(h1_close[b1])
+        he50 = float(h1_ema50[b1])
+        hsl3 = float(h1_slope3[b1])
+        if use_trend_filter:
+            if not (np.isfinite(hc1) and np.isfinite(he50) and np.isfinite(hsl3)):
+                counters["trend_filter_reject"] += 1
+                continue
+            if direction > 0 and not (hc1 > he50 and hsl3 > 0.0):
+                counters["trend_filter_reject"] += 1
+                continue
+            if direction < 0 and not (hc1 < he50 and hsl3 < 0.0):
+                counters["trend_filter_reject"] += 1
+                continue
+
         # Quote at bar0 open
         rec0 = store.mmaps[fi0][idx0]
         bid0 = float(rec0["bid"])
@@ -695,6 +821,10 @@ def run_orb_ustec_m5(
         pos_tp_px = tp_px
         pos_peak_fav = 0.0
         pos_trail_moves = 0
+        pos_body_ratio = float(body_ratios[b1])
+        pos_h1_struct = STRUCT_LABELS[int(h1_struct[b1])]
+        pos_m15_struct = STRUCT_LABELS[int(m15_struct[b1])]
+        pos_h1_slope3 = hsl3 if np.isfinite(hsl3) else 0.0
         init_mtm = fill_bid if direction > 0 else fill_ask
         pos_min_eq = balance + direction * (init_mtm - fill_px) * lot * MONEY_PER_PT_PER_LOT
         _rec_dd(pos_min_eq)
@@ -895,6 +1025,24 @@ def analyze_s2c2_overlap(cand_trades: list[SimTrade], s2_live: list[CoreTrade]) 
     }
 
 
+def _bucket_stats(sub: list[SimTrade]) -> str:
+    if not sub:
+        return "0 / - / - / 0"
+    pnls = np.array([t.pnl_usc for t in sub], dtype=np.float64)
+    wr = 100.0 * float(np.sum(pnls > 0.0)) / len(sub)
+    pf = calc_pf(pnls, 0)
+    net = float(np.sum(pnls))
+    return f"{len(sub)} / {wr:.0f}% / {pf:.2f} / {net:+.0f}"
+
+
+def _alignment_bucket(t: SimTrade, struct_val: str) -> str:
+    if struct_val == "Sideways":
+        return "Sideways"
+    if (t.direction > 0 and struct_val == "HH/HL") or (t.direction < 0 and struct_val == "LH/LL"):
+        return "With-Struct"
+    return "Counter-Struct"
+
+
 def build_report(
     results: list[tuple[str, int, list[SimTrade], dict[str, Any], dict[str, Any]]],
     ustec_ticks: int,
@@ -905,9 +1053,9 @@ def build_report(
 ) -> str:
     lines: list[str] = []
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
-    lines.append(f"# USTECc M5 ORB Baseline — Real-Tick Report ({now_str})")
+    lines.append(f"# USTECc M5 ORB A/B Evaluation: Baseline vs +H1 Trend Filter ({now_str})")
     lines.append("")
-    lines.append("## 0. Live MT5 Specs (`#443101362`), Real-Tick Dataset & Locked Baseline")
+    lines.append("## 0. Live MT5 Specs (`#443101362`), Real-Tick Dataset & Zero-Lookahead A/B Rules")
     lines.append("")
     lines.append("- **Live MT5 Symbol (`Exness-MT5Real44`, Standard Cent USC):** `USTECc` (`Cent\\Indices\\USTECc`, US Tech 100 Index, `trade_mode=4` FULL)")
     lines.append("  - `Digits=2`, `Point=0.01`, `ContractSize=0.01`, `TickSize=0.01`, `TickValue=0.01 USC` -> **`1.00 USC / index pt / 1.00 lot`**, **`0.05 USC / index pt / 0.05 MinLot`**")
@@ -918,14 +1066,17 @@ def build_report(
     lines.append("  - *Feed Parity Note:* Exness archive has `USTECc` from `2026-09` onward only (`2025-11..2026-08` = HTTP 404). Verified tick-for-tick on `2026-12` (`23.45M` ticks) that **`USTECm` and `USTECc` share the exact identical Standard bid/ask/spread feed** (`p50=0.90`, `mean=0.97`, `p90=1.12` index pts to `0.01` pt; whereas `USTEC` Pro is tighter at `0.63` pt and was NOT used).")
     lines.append(f"  - Measured 13-Month Real-Tick Spread (`09:30–10:30 ET`, US Open): `min={us_spread['min']:.2f}`, **`p50={us_spread['p50']:.2f}`**, `mean={us_spread['mean']:.2f}`, `p90={us_spread['p90']:.2f}`, `p99={us_spread['p99']:.2f}`, `max={us_spread['max']:.2f}` index pts.")
     lines.append(f"  - Market Scale (`2025.12–2026.12`): `OR(09:30–10:00 ET)` width median **`{arr_stats['or_p50']:.1f}` pts** (`p25={arr_stats['or_p25']:.1f}`, `p75={arr_stats['or_p75']:.1f}`, `p90={arr_stats['or_p90']:.1f}`), `H1_ATR(14)` @ 10:00 ET median **`{arr_stats['h1_atr_p50']:.1f}` pts**, `M15_ATR(14)` @ 10:00 ET median **`{arr_stats['m15_atr_p50']:.1f}` pts**.")
+    lines.append("- **Strict Multi-Timeframe Zero-Lookahead Alignment (Asserted in Code):**")
+    lines.append("  - Every H1 (`t_h1 + 3600 <= t_m5_bar1 + 300`) and M15 (`t_m15 + 900 <= t_m5_bar1 + 300`) value uses strictly closed `shift 1` bars only (never running `shift 0`).")
+    lines.append("  - **A/B Comparison:** `Baseline` (no trend filter) vs **`+Trend`** (adds single closed-H1 condition: `BUY` requires `close_H1 > EMA50[1]` & `Slope_3 > 0`; `SELL` requires `close_H1 < EMA50[1]` & `Slope_3 < 0`, where `Slope_3 = (EMA50[1] - EMA50[4]) / H1_ATR14[1]`).")
     lines.append(f"- **Live Gold S2c2 Reference (`XAUUSDc_REAL`, read-only `{xau_ticks:,}` ticks):** `{s2_live_cnt}` trades passing real-equity SL cap (`<= 32.25 USD` @ `1,031.86 USC`).")
     lines.append("- **Strict 4-Gate Pass Criteria (after real spread):** **`H1 PF >= 1.15`** AND **`H2 PF >= 1.15`** AND **`PF ex-Top2 >= 1.10`** AND **`Max Equity DD <= 25.0%`**.")
     lines.append("")
 
     # Section 1: Master Scorecard
-    lines.append("## 1. Master Scorecard & 4-Gate Verdict (`2025.12.01–2026.12.29` | `10,000 USC`, Risk `0.50%`, Magic `202661`)")
+    lines.append("## 1. Master A/B Scorecard & 4-Gate Verdict (`2025.12.01–2026.12.29` | `10,000 USC`, Risk `0.50%`, Magic `202661`)")
     lines.append("")
-    lines.append("| Strategy & Delay | Trades (Tr/Mo) | WR % | Hold Avg / Med | Sp % AvgWin (GW) | **PF Full** | **PF ex1 / ex2** | PF (0-Sp) | **H1 PF** | **H2 PF** | Net (USC) | **Max Eq DD** | BUY / SELL PF | **Verdict** |")
+    lines.append("| Variant, Exit & Delay | Trades (Tr/Mo) | WR % | Hold Avg / Med | Sp % AvgWin (GW) | **PF Full** | **PF ex1 / ex2** | PF (0-Sp) | **H1 PF** | **H2 PF** | Net (USC) | **Max Eq DD** | BUY / SELL PF | **Verdict** |")
     lines.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |")
 
     passed: list[str] = []
@@ -1008,12 +1159,56 @@ def build_report(
             f"{ov['both_loss_days']}d | **{ov['daily_r_corr_all']:+.3f}** / {ov['daily_r_corr_ov']:+.3f} |"
         )
 
-    # Section 4: Diagnostics (DST split, filter rejections, latency slippage)
+    # Section 4: Breakout Bar BodyRatio & Causal Market Structure Breakdown
     lines.append("")
-    lines.append("## 4. Diagnostics: US DST Split, Filter Counters & Execution Quality (`100ms` vs `250ms`)")
+    lines.append("## 4. Breakout Bar `BodyRatio` & Causal Market Structure Analysis (`100ms`, Closed Swings `L=2, R=2`)")
     lines.append("")
-    lines.append("| Strategy & Delay | EST (n / PF / Net) | EDT (n / PF / Net) | Avg Slip (pts) | OR6 Days | Narrow / Wide Skip | Spread Reject | Delay InvalidStops | Overshoot Reject |")
-    lines.append("| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |")
+    lines.append("### 4.1 Breakout Bar `BodyRatio = |Close - Open| / (High - Low)` (Mean / Median)")
+    lines.append("")
+    lines.append("| Variant & Exit (`100ms`) | All Trades (Mean / Med) | Winners (Mean / Med) | Losers (Mean / Med) | `BodyRatio >= 0.60` (n / WR / PF / Net) | `BodyRatio < 0.60` (n / WR / PF / Net) |")
+    lines.append("| --- | ---: | ---: | ---: | ---: | ---: |")
+    for tag, d_ms, trs, _, _ in results:
+        if d_ms != 100:
+            continue
+        br_all = np.array([t.body_ratio for t in trs], dtype=np.float64)
+        br_win = np.array([t.body_ratio for t in trs if t.pnl_usc > 0.0], dtype=np.float64)
+        br_los = np.array([t.body_ratio for t in trs if t.pnl_usc <= 0.0], dtype=np.float64)
+        hi_br = [t for t in trs if t.body_ratio >= 0.60]
+        lo_br = [t for t in trs if t.body_ratio < 0.60]
+        lines.append(
+            f"| **{tag}** | {np.mean(br_all):.3f} / {np.median(br_all):.3f} | "
+            f"{np.mean(br_win):.3f} / {np.median(br_win):.3f} | "
+            f"{np.mean(br_los):.3f} / {np.median(br_los):.3f} | "
+            f"{_bucket_stats(hi_br)} | {_bucket_stats(lo_br)} |"
+        )
+
+    lines.append("")
+    lines.append("### 4.2 Closed-Swing Market Structure Breakdown (`n / WR / PF / Net USC`)")
+    lines.append("")
+    lines.append("*Strictly causal pivot confirmation (`L=2, R=2`): pivot at `p` is used ONLY after bar `p+2` has closed before `bar0` open. Format per cell: `n / WR% / PF / Net USC`.*")
+    lines.append("")
+    lines.append("| Variant & Exit (`100ms`) | TF | `HH/HL` (Uptrend) | `LH/LL` (Downtrend) | `Sideways` (Mixed) | **With-Struct** | **Counter-Struct** | **Sideways** |")
+    lines.append("| --- | :---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    for tag, d_ms, trs, _, _ in results:
+        if d_ms != 100:
+            continue
+        for tf_lbl, attr in [("H1 (L2/R2)", "h1_struct"), ("M15 (L2/R2)", "m15_struct")]:
+            b_hh = [t for t in trs if getattr(t, attr) == "HH/HL"]
+            b_ll = [t for t in trs if getattr(t, attr) == "LH/LL"]
+            b_sw = [t for t in trs if getattr(t, attr) == "Sideways"]
+            b_with = [t for t in trs if _alignment_bucket(t, getattr(t, attr)) == "With-Struct"]
+            b_cntr = [t for t in trs if _alignment_bucket(t, getattr(t, attr)) == "Counter-Struct"]
+            lines.append(
+                f"| **{tag}** | {tf_lbl} | {_bucket_stats(b_hh)} | {_bucket_stats(b_ll)} | {_bucket_stats(b_sw)} | "
+                f"{_bucket_stats(b_with)} | {_bucket_stats(b_cntr)} | {_bucket_stats(b_sw)} |"
+            )
+
+    # Section 5: Diagnostics (DST split, filter rejections, latency slippage)
+    lines.append("")
+    lines.append("## 5. Diagnostics: US DST Split, Filter Counters & Execution Quality (`100ms` vs `250ms`)")
+    lines.append("")
+    lines.append("| Variant, Exit & Delay | EST (n / PF / Net) | EDT (n / PF / Net) | Avg Slip (pts) | OR6 Days | Narrow / Wide Skip | Trend Reject | Spread / Delay / Overshoot Reject |")
+    lines.append("| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |")
     for tag, d_ms, trs, meta, _ in results:
         est_p = np.array([t.pnl_usc for t in trs if not t.is_dst], dtype=np.float64)
         edt_p = np.array([t.pnl_usc for t in trs if t.is_dst], dtype=np.float64)
@@ -1023,7 +1218,7 @@ def build_report(
         lines.append(
             f"| {tag} ({d_ms}ms) | {est_str} | {edt_str} | {avg_slip:+.3f} | "
             f"{meta['days_with_or6']} | {meta['days_or_filtered_narrow']} / {meta['days_or_filtered_wide']} | "
-            f"{meta['spread_reject']} | {meta['invalid_stops_delay']} | {meta['risk_overshoot_reject']} |"
+            f"{meta['trend_filter_reject']} | {meta['spread_reject']} / {meta['invalid_stops_delay']} / {meta['risk_overshoot_reject']} |"
         )
 
     lines.append("")
@@ -1104,15 +1299,24 @@ def main() -> None:
             f"H1_ATR p50={arr_stats['h1_atr_p50']:.1f} pts | M15_ATR p50={arr_stats['m15_atr_p50']:.1f} pts"
         )
 
-        # 3. Run Baseline O1 (Fixed RR 2.0) and O2 (Uncapped Trail 2.5x M15_ATR14) at 100ms & 250ms
+        # 3. Run A/B Comparison: Baseline vs +Trend (H1 EMA50 + Slope_3), O1 & O2 at 100ms & 250ms
         results: list[tuple[str, int, list[SimTrade], dict[str, Any], dict[str, Any]]] = []
         configs = [
-            ("O1", 1.0, "O1 (Fixed RR 2.0:1)"),
-            ("O2", 1.0, "O2 (Trail 2.5x M15 ATR, +1R)"),
+            ("O1", False, 1.0, "Baseline — O1 (RR 2.0:1)"),
+            ("O2", False, 1.0, "Baseline — O2 (Trail 2.5x M15 ATR)"),
+            ("O1", True, 1.0, "+Trend — O1 (RR 2.0:1)"),
+            ("O2", True, 1.0, "+Trend — O2 (Trail 2.5x M15 ATR)"),
         ]
-        for mode, tr_start, tag in configs:
+        for mode, use_tf, tr_start, tag in configs:
             for d_ms in (100, 250):
-                trs, meta = run_orb_ustec_m5(ustec_store, arr, mode=mode, delay_ms=d_ms, trail_start_r=tr_start)
+                trs, meta = run_orb_ustec_m5(
+                    ustec_store,
+                    arr,
+                    mode=mode,
+                    delay_ms=d_ms,
+                    use_trend_filter=use_tf,
+                    trail_start_r=tr_start,
+                )
                 ov = analyze_s2c2_overlap(trs, s2_live)
                 results.append((tag, d_ms, trs, meta, ov))
                 st_f = summarize_trades(trs, MONTHS_TOTAL, dd_override=(meta["max_eq_dd_usc"], meta["max_eq_dd_pct"]))
