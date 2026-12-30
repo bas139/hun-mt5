@@ -177,6 +177,13 @@ def test_monte_carlo_stress_test_percentiles_and_risk_scaling() -> None:
     assert 0.0 <= mc_low.median_max_dd_pct <= mc_low.p90_max_dd_pct <= mc_low.p95_max_dd_pct <= mc_low.p99_max_dd_pct
     assert mc_high.p95_max_dd_pct > mc_low.p95_max_dd_pct
 
+    # True Bootstrap (replace=True) must produce genuine return dispersion even with zero slippage/drop
+    mc_boot = run_monte_carlo_stress_test(
+        r_series, n_runs=1500, risk_pct=0.50, slippage_range_r=(0.0, 0.0), drop_win_pct=0.0, bootstrap=True, seed=99
+    )
+    assert mc_boot.p05_return_pct < mc_boot.median_return_pct - 1.0
+    assert 0.0 < mc_boot.prob_profit_pct < 100.0
+
 
 def test_evaluate_gemini_ab_csv_counterfactual(tmp_path: Path) -> None:
     csv_path = tmp_path / "aq_gemini_ab_log.csv"

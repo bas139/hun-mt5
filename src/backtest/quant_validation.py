@@ -632,9 +632,10 @@ def run_monte_carlo_stress_test(
     risk_pct: float = 0.50,
     slippage_range_r: tuple[float, float] = (0.02, 0.08),
     drop_win_pct: float = 7.5,
+    bootstrap: bool = True,
     seed: int = 2026,
 ) -> MonteCarloResult:
-    """Monte Carlo permutation stress test with random adverse slippage & dropped winners."""
+    """Monte Carlo stress test using Bootstrap resampling (with replacement) + slippage + optional win drop."""
     arr = np.asarray(r_outcomes, dtype=np.float64)
     n = len(arr)
     if n == 0 or n_runs <= 0:
@@ -648,11 +649,11 @@ def run_monte_carlo_stress_test(
     max_dds = np.empty(n_runs, dtype=np.float64)
 
     for k in range(n_runs):
-        perm = rng.permutation(arr)
+        sample = rng.choice(arr, size=n, replace=True) if bootstrap else rng.permutation(arr)
         slip = rng.uniform(slippage_range_r[0], slippage_range_r[1], size=n)
-        stressed = perm - slip
+        stressed = sample - slip
         if drop_prob > 0.0:
-            win_idx = perm > 0.0
+            win_idx = sample > 0.0
             drop_mask = win_idx & (rng.random(size=n) < drop_prob)
             stressed = stressed[~drop_mask]
 
@@ -815,9 +816,9 @@ def load_live_mt5_validation_dataset(
         tf_up = tf_str.upper()
         bars_cache[(sym, tf_up)] = df
 
-        htf1_df, _ = _fetch_mt5_or_feed(sym, HTF_STR_MAP.get(tf_up, "H1"), max(1200, bars_per_pair // 2), feed, allow_network=allow_network)
-        htf2_df, _ = _fetch_mt5_or_feed(sym, HTF2_STR_MAP.get(tf_up, "H4"), max(1000, bars_per_pair // 3), feed, allow_network=allow_network)
-        d1_df, _ = _fetch_mt5_or_feed(sym, "D1", 1000, feed, allow_network=allow_network)
+        htf1_df, _ = _fetch_mt5_or_feed(sym, HTF_STR_MAP.get(tf_up, "H1"), max(1500, bars_per_pair // 2), feed, allow_network=allow_network)
+        htf2_df, _ = _fetch_mt5_or_feed(sym, HTF2_STR_MAP.get(tf_up, "H4"), max(1200, bars_per_pair // 3), feed, allow_network=allow_network)
+        d1_df, _ = _fetch_mt5_or_feed(sym, "D1", 2500, feed, allow_network=allow_network)
 
         spec = get_symbol_spec(sym)
         live_spread = _get_live_mt5_spread(sym, spec.typical_spread_points * spec.point) if src == "MT5" else None
