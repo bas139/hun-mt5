@@ -36,19 +36,27 @@ def _filter_parity_window(trades: list[CoreTrade]) -> list[CoreTrade]:
     return [t for t in trades if PARITY_START_TS <= t.entry_time < TRAIN_END_EXCL_TS]
 
 
-def _parse_mt5_log(log_path: Path, tag: str) -> list[tuple[str, str]]:
-    """Return list of (entry_time_str, direction) from the MOST RECENT run for `tag` in MT5 log."""
+def _read_mt5_log_text(log_path: Path) -> str:
+    raw = log_path.read_bytes()
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")) or b"\x00" in raw[:200]:
+        return raw.decode("utf-16-le", errors="ignore")
+    return raw.decode("utf-8", errors="ignore")
+
+
+def _parse_mt5_log(log_path: Path, tag: str) -> tuple[list[tuple[str, str]], list[tuple[str, float, float]]]:
+    """Return (entries, exits) from the MOST RECENT run for `tag` in MT5 log."""
     if not log_path.exists():
-        return []
-    txt = log_path.read_text(encoding="utf-8", errors="ignore")
-    # Split on test start markers so we only read the latest run of this tag
-    pat = re.compile(rf"PARITY_ENTRY\|{re.escape(tag)}\|(\d{{4}}\.\d{{2}}\.\d{{2}} \d{{2}}:\d{{2}})\|(BUY|SELL)\|")
+        return [], []
+    txt = _read_mt5_log_text(log_path)
+    pat_in = re.compile(rf"PARITY_ENTRY\|{re.escape(tag)}\|(\d{{4}}\.\d{{2}}\.\d{{2}} \d{{2}}:\d{{2}})\|(BUY|SELL)\|")
+    pat_out = re.compile(rf"PARITY_EXIT\|{re.escape(tag)}\|(\d{{4}}\.\d{{2}}\.\d{{2}} \d{{2}}:\d{{2}})\|px=([0-9.]+)\|pnl=([+-]?[0-9.]+)")
     blocks = re.split(r"test Experts\\AuraQuant_Core", txt)
     for blk in reversed(blocks):
-        found = pat.findall(blk)
-        if found:
-            return found
-    return []
+        found_in = pat_in.findall(blk)
+        if found_in:
+            found_out = [(ts, float(px), float(pnl)) for ts, px, pnl in pat_out.findall(blk)]
+            return found_in, found_out
+    return [], []
 
 
 def main() -> None:
@@ -95,17 +103,26 @@ def main() -> None:
                 print(f"    {_fmt_ts(t.entry_time)} {d} @ {t.entry_price:.2f} -> {_fmt_ts(t.exit_time)} ({t.exit_reason}) {t.r_multiple:+.2f}R")
 
         if args.mt5_log is not None:
-            mt5_entries = _parse_mt5_log(args.mt5_log, tag)
+            mt5_entries, mt5_exits = _parse_mt5_log(args.mt5_log, tag)
             py_entries = [(_fmt_ts(t.entry_time), "BUY" if t.direction > 0 else "SELL") for t in trs]
             py_set, mt5_set = set(py_entries), set(mt5_entries)
             matched = len(py_set & mt5_set)
-            print(f"  MT5 DIFF [{tag}]: Python={len(py_entries)} | MT5={len(mt5_entries)} | Exact Entry Matches={matched}")
-            only_py = sorted(py_set - mt5_set)[:5]
-            only_mt5 = sorted(mt5_set - py_set)[:5]
+            pct = (matched / max(len(py_entries), 1)) * 100.0
+            mt5_net = sum(p for _, _, p in mt5_exits)
+            mt5_gw = sum(p for _, _, p in mt5_exits if p > 0)
+            mt5_gl = abs(sum(p for _, _, p in mt5_exits if p <= 0))
+            mt5_pf = (mt5_gw / mt5_gl) if mt5_gl > 1e-9 else 0.0
+            print(
+                f"  MT5 DIFF [{tag}]: Python={len(py_entries)} | MT5={len(mt5_entries)} | "
+                f"Exact Entry Matches={matched}/{len(py_entries)} ({pct:.1f}%) | "
+                f"MT5 Exits={len(mt5_exits)} Net={mt5_net:+.2f} PF={mt5_pf:.3f}"
+            )
+            only_py = sorted(py_set - mt5_set)[:8]
+            only_mt5 = sorted(mt5_set - py_set)[:8]
             if only_py:
-                print(f"    In Python only (first 5): {only_py}")
+                print(f"    In Python only (up to 8): {only_py}")
             if only_mt5:
-                print(f"    In MT5 only    (first 5): {only_mt5}")
+                print(f"    In MT5 only    (up to 8): {only_mt5}")
 
 
 if __name__ == "__main__":
