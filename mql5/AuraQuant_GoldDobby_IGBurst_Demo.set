@@ -1,4 +1,4 @@
-; AuraQuant Gold Dobby Scalper v1.10 — Mode 2: IG-Reel Style Multi-Order Scalp Burst (M15 Demo)
+; AuraQuant Gold Dobby Scalper — Mode 2: IG-Reel Style Multi-Order Scalp Burst (M15 Demo)
 ; Attach to: XAUUSD / XAUUSDm (Timeframe: M15) on a USD DEMO Account ($500 - $1,000+)
 ; Fires 5 stacked 0.01 micro-orders on EMA(9/21/50) + 16-Bar Breakout with ATR Trailing & Hard SL
 ; Recent 6-Month Exness Gold Validation: PF 1.20 | Net +$768.1 | H1 +$417 / H2 +$351
@@ -7,14 +7,11 @@ InpAllowLiveAccount=false
 InpMagicNumber=202698
 InpMaxSpreadPoints=400
 InpSlippagePoints=50
-InpMaxAtrPrice=0.0
-InpMaxAtrPercent=0.0
 InpBurstOrderCount=5
 InpBurstLotPerOrder=0.01
 InpBurstFastEma=9
 InpBurstSlowEma=21
 InpBurstTrendEma=50
-InpBurstMacroEma=0
 InpBurstLookback=16
 InpBurstTpAtrMult=2.8
 InpBurstSlAtrMult=1.2

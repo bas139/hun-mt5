@@ -2,13 +2,12 @@
 
 Pulls real Exness Gold (`XAUUSDc`) historical M15 & M5 bars from the local MT5 terminal
 and evaluates realistic bar-by-bar execution (conservative worst-case SL before TP,
-Exness spread, zero repaint on closed bars, Train vs Blind OOS stability check) on a
+Exness spread, zero repaint on closed bars, split-half H1/H2 stability check) on a
 Standard-lot XAUUSD/XAUUSDm scale (100 oz/lot -> 0.01 lot = $1.00 per $1.00 price move).
 """
 
 from __future__ import annotations
 
-import argparse
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Literal
@@ -23,48 +22,43 @@ class GridConfig:
     name: str
     tf: Literal["M15", "M5"] = "M15"
     rsi_period: int = 14
-    rsi_buy: float = 38.0
-    rsi_sell: float = 62.0
+    rsi_buy: float = 30.0
+    rsi_sell: float = 70.0
     confirm_crossback: bool = True
-    trend_ema_period: int = 200      # 0=off, >0 only trade with EMA trend
-    max_atr_usd: float = 11.0        # 0=off, skip entry when ATR > cap
+    trend_ema_period: int = 0        # 0=off, >0 only trade with EMA trend
+    max_atr_usd: float = 0.0         # 0=off, skip entry when ATR > cap
     base_lot: float = 0.01
     martingale_mult: float = 2.0
     max_levels: int = 4
-    step_usd: float = 5.0            # Minimum adverse distance ($) from last entry
-    add_on_bar_close_only: bool = True
-    l1_tp_usd: float = 18.0
-    l1_trail_start_usd: float = 8.0
-    l1_trail_dist_usd: float = 3.5
-    recovery_tp_usd: float = 2.0
-    hard_basket_sl_usd: float = 55.0
-    max_sl_per_day: int = 1
-    skip_monday: bool = True
-    session_start: int = 0           # Server/UTC hour inclusive (0..23)
-    session_end: int = 23            # Server/UTC hour inclusive
-    spread_usd: float = 0.20
+    step_usd: float = 6.0            # Minimum distance ($) from last entry to add next recovery leg
+    add_on_bar_close_only: bool = True  # Max 1 recovery add per closed bar (prevents flash-crash stacking)
+    l1_tp_usd: float = 12.0          # Level-1 runner TP ($)
+    l1_trail_start_usd: float = 6.0  # Level-1 trailing activation ($) (0=off)
+    l1_trail_dist_usd: float = 3.0   # Level-1 trailing lock distance ($)
+    recovery_tp_usd: float = 2.00    # Level-2+ quick basket exit TP ($)
+    hard_basket_sl_usd: float = 55.0 # Hard basket SL ($)
+    max_sl_per_day: int = 1          # Relick 1-and-done circuit breaker
+    skip_monday: bool = True         # Relick No-Monday filter
+    spread_usd: float = 0.20         # Exness typical 200 pts on 3-digit XAUUSDm
 
 
 @dataclass(frozen=True)
 class BurstConfig:
     name: str
     tf: Literal["M5", "M15"] = "M15"
-    burst_orders: int = 5
+    burst_orders: int = 5            # Stacked micro-orders (IG reel style)
     lot_per_order: float = 0.01
     fast_ema: int = 9
     slow_ema: int = 21
     trend_ema: int = 50
-    entry_style: Literal["breakout", "ema_impulse", "ema_pullback"] = "breakout"
-    lookback: int = 16
-    impulse_atr_mult: float = 0.60
-    tp_atr_mult: float = 2.8
+    entry_style: Literal["breakout", "asian_orb", "ema_impulse"] = "breakout"
+    lookback: int = 12
+    tp_atr_mult: float = 2.2
     sl_atr_mult: float = 1.2
-    trail_start_atr: float = 1.1
+    trail_start_atr: float = 1.0
     trail_dist_atr: float = 0.7
     max_sl_per_day: int = 1
     skip_monday: bool = True
-    session_start: int = 7
-    session_end: int = 19
     cooldown_bars: int = 6
     spread_usd: float = 0.20
 
@@ -73,7 +67,6 @@ class BurstConfig:
 class SimResult:
     name: str
     baskets: int
-    baskets_per_day: float
     wins: int
     losses: int
     winrate_pct: float
@@ -137,9 +130,9 @@ def compute_ema(close: np.ndarray, period: int) -> np.ndarray:
     return out
 
 
-def summarize(name: str, trades: list[tuple[int, float, int]], split_ts: int, trading_days: int) -> SimResult:
+def summarize(name: str, trades: list[tuple[int, float, int]], split_ts: int) -> SimResult:
     if not trades:
-        return SimResult(name, 0, 0.0, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0)
+        return SimResult(name, 0, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0)
     pnls = [t[1] for t in trades]
     wins = sum(1 for p in pnls if p > 0)
     losses = sum(1 for p in pnls if p <= 0)
@@ -165,42 +158,20 @@ def summarize(name: str, trades: list[tuple[int, float, int]], split_ts: int, tr
         daily[day_key] = daily.get(day_key, 0.0) + p
     worst_day = min(daily.values()) if daily else 0.0
     l4_hits = sum(1 for _, _, lvl in trades if lvl >= 4)
-    bpd = len(trades) / max(trading_days, 1)
-    return SimResult(name, len(trades), bpd, wins, losses, 100.0 * wins / len(trades), net, h1, h2, max_dd, worst_day, pf, l4_hits)
+    return SimResult(name, len(trades), wins, losses, 100.0 * wins / len(trades), net, h1, h2, max_dd, worst_day, pf, l4_hits)
 
 
-class CachedBars:
-    """Precomputed arrays & indicator cache so multi-config M5 sweeps run in seconds."""
+def simulate_relick_grid(df: pd.DataFrame, cfg: GridConfig) -> SimResult:
+    times = df["time"].to_numpy(dtype=np.int64)
+    opens = df["open"].to_numpy(dtype=np.float64)
+    highs = df["high"].to_numpy(dtype=np.float64)
+    lows = df["low"].to_numpy(dtype=np.float64)
+    closes = df["close"].to_numpy(dtype=np.float64)
+    weekdays = df["dt"].dt.day_of_week.to_numpy()
 
-    def __init__(self, df: pd.DataFrame) -> None:
-        self.times = df["time"].to_numpy(dtype=np.int64)
-        self.opens = df["open"].to_numpy(dtype=np.float64)
-        self.highs = df["high"].to_numpy(dtype=np.float64)
-        self.lows = df["low"].to_numpy(dtype=np.float64)
-        self.closes = df["close"].to_numpy(dtype=np.float64)
-        self.weekdays = df["dt"].dt.day_of_week.to_numpy()
-        self.hours = df["dt"].dt.hour.to_numpy()
-        self.day_ids = self.times // 86400
-        self.trading_days = int(len(np.unique(self.day_ids)))
-        self.atr14 = compute_atr(self.highs, self.lows, self.closes, 14)
-        self._rsi: dict[int, np.ndarray] = {}
-        self._ema: dict[int, np.ndarray] = {}
-
-    def rsi(self, period: int) -> np.ndarray:
-        if period not in self._rsi:
-            self._rsi[period] = compute_rsi_wilder(self.closes, period)
-        return self._rsi[period]
-
-    def ema(self, period: int) -> np.ndarray:
-        if period not in self._ema:
-            self._ema[period] = compute_ema(self.closes, period)
-        return self._ema[period]
-
-
-def simulate_relick_grid_fast(b: CachedBars, cfg: GridConfig) -> SimResult:
-    rsi = b.rsi(cfg.rsi_period)
-    atr = b.atr14
-    ema = b.ema(cfg.trend_ema_period) if cfg.trend_ema_period > 0 else None
+    rsi = compute_rsi_wilder(closes, cfg.rsi_period)
+    atr = compute_atr(highs, lows, closes, 14)
+    ema = compute_ema(closes, cfg.trend_ema_period) if cfg.trend_ema_period > 0 else None
 
     direction = 0
     entries: list[tuple[float, float]] = []
@@ -216,69 +187,73 @@ def simulate_relick_grid_fast(b: CachedBars, cfg: GridConfig) -> SimResult:
         close_px = mark_bid if side > 0 else (mark_bid + cfg.spread_usd)
         return sum((close_px - px) * side * lot * 100.0 for px, lot in legs)
 
-    n = len(b.times)
+    n = len(df)
     start_idx = max(cfg.rsi_period + 5, cfg.trend_ema_period + 5, 30)
-    split_ts = int(b.times[start_idx + (n - start_idx) // 2])
+    split_ts = int(times[start_idx + (n - start_idx) // 2])
 
     for i in range(start_idx, n):
-        day_id = int(b.day_ids[i])
+        day_id = int(times[i] // 86400)
         if day_id != day_key_cur:
             day_key_cur = day_id
             sl_today = 0
 
         if direction != 0:
+            # 1) Check bar open for bar-close-confirmed recovery grid add (max 1 per bar)
             if cfg.add_on_bar_close_only and len(entries) < cfg.max_levels:
-                adverse = (last_entry_ref - b.opens[i]) if direction > 0 else (b.opens[i] - last_entry_ref)
+                adverse = (last_entry_ref - opens[i]) if direction > 0 else (opens[i] - last_entry_ref)
                 if adverse >= cfg.step_usd:
-                    open_pnl = basket_pnl(b.opens[i], direction, entries)
-                    if open_pnl > -(cfg.hard_basket_sl_usd * 0.90):
+                    open_pnl = basket_pnl(opens[i], direction, entries)
+                    if open_pnl > -cfg.hard_basket_sl_usd:
                         new_lot = cfg.base_lot * (cfg.martingale_mult ** len(entries))
-                        exec_px = (b.opens[i] + cfg.spread_usd) if direction > 0 else b.opens[i]
+                        exec_px = (opens[i] + cfg.spread_usd) if direction > 0 else opens[i]
                         entries.append((exec_px, new_lot))
-                        last_entry_ref = b.opens[i]
-                        l1_trail_floor = -1e9
+                        last_entry_ref = opens[i]
+                        l1_trail_floor = -1e9  # Recovery mode disables L1 trail
 
+            # 2) Intra-bar PnL bounds
             if direction > 0:
-                worst_pnl = basket_pnl(b.lows[i], direction, entries)
-                best_pnl = basket_pnl(b.highs[i], direction, entries)
+                worst_pnl = basket_pnl(lows[i], direction, entries)
+                best_pnl = basket_pnl(highs[i], direction, entries)
             else:
-                worst_pnl = basket_pnl(b.highs[i], direction, entries)
-                best_pnl = basket_pnl(b.lows[i], direction, entries)
+                worst_pnl = basket_pnl(highs[i], direction, entries)
+                best_pnl = basket_pnl(lows[i], direction, entries)
 
+            # Hard Basket SL checked first (conservative)
             if worst_pnl <= -cfg.hard_basket_sl_usd:
-                trades.append((int(b.times[i]), -cfg.hard_basket_sl_usd, len(entries)))
+                trades.append((int(times[i]), -cfg.hard_basket_sl_usd, len(entries)))
                 sl_today += 1
                 direction = 0
                 entries = []
                 continue
 
+            # Level-1 trailing stop check (from prior bar's locked floor)
             if len(entries) == 1 and l1_trail_floor > -1e8 and worst_pnl <= l1_trail_floor:
-                trades.append((int(b.times[i]), l1_trail_floor, 1))
+                trades.append((int(times[i]), l1_trail_floor, 1))
                 direction = 0
                 entries = []
                 continue
 
+            # TP check (2-level exit: wider L1 TP vs quick Recovery TP)
             tp_target = cfg.l1_tp_usd if len(entries) == 1 else cfg.recovery_tp_usd
             if best_pnl >= tp_target:
-                trades.append((int(b.times[i]), tp_target, len(entries)))
+                trades.append((int(times[i]), tp_target, len(entries)))
                 direction = 0
                 entries = []
                 continue
 
+            # Update L1 trailing floor using bar close (causal, no lookahead)
             if len(entries) == 1 and cfg.l1_trail_start_usd > 0.0:
-                close_pnl = basket_pnl(b.closes[i], direction, entries)
+                close_pnl = basket_pnl(closes[i], direction, entries)
                 if close_pnl > l1_peak_pnl:
                     l1_peak_pnl = close_pnl
                 if l1_peak_pnl >= cfg.l1_trail_start_usd:
                     l1_trail_floor = max(l1_trail_floor, l1_peak_pnl - cfg.l1_trail_dist_usd)
+
             continue
 
-        if cfg.skip_monday and b.weekdays[i] == 0:
+        if cfg.skip_monday and weekdays[i] == 0:
             continue
         if cfg.max_sl_per_day > 0 and sl_today >= cfg.max_sl_per_day:
-            continue
-        hr = int(b.hours[i])
-        if hr < cfg.session_start or hr > cfg.session_end:
             continue
 
         r1, r2 = rsi[i - 1], rsi[i - 2]
@@ -301,28 +276,36 @@ def simulate_relick_grid_fast(b: CachedBars, cfg: GridConfig) -> SimResult:
                 sig = -1
 
         if sig != 0 and ema is not None:
-            if sig == 1 and b.closes[i - 1] < ema[i - 1]:
+            if sig == 1 and closes[i - 1] < ema[i - 1]:
                 sig = 0
-            elif sig == -1 and b.closes[i - 1] > ema[i - 1]:
+            elif sig == -1 and closes[i - 1] > ema[i - 1]:
                 sig = 0
 
         if sig != 0:
             direction = sig
-            ref_px = b.opens[i]
+            ref_px = opens[i]
             exec_px = (ref_px + cfg.spread_usd) if sig > 0 else ref_px
             entries = [(exec_px, cfg.base_lot)]
             last_entry_ref = ref_px
             l1_peak_pnl = 0.0
             l1_trail_floor = -1e9
 
-    return summarize(cfg.name, trades, split_ts, b.trading_days)
+    return summarize(cfg.name, trades, split_ts)
 
 
-def simulate_ig_burst_fast(b: CachedBars, cfg: BurstConfig) -> SimResult:
-    ema_f = b.ema(cfg.fast_ema)
-    ema_s = b.ema(cfg.slow_ema)
-    ema_t = b.ema(cfg.trend_ema)
-    atr = b.atr14
+def simulate_ig_burst(df: pd.DataFrame, cfg: BurstConfig) -> SimResult:
+    times = df["time"].to_numpy(dtype=np.int64)
+    opens = df["open"].to_numpy(dtype=np.float64)
+    highs = df["high"].to_numpy(dtype=np.float64)
+    lows = df["low"].to_numpy(dtype=np.float64)
+    closes = df["close"].to_numpy(dtype=np.float64)
+    weekdays = df["dt"].dt.day_of_week.to_numpy()
+    hours = df["dt"].dt.hour.to_numpy()
+
+    ema_f = compute_ema(closes, cfg.fast_ema)
+    ema_s = compute_ema(closes, cfg.slow_ema)
+    ema_t = compute_ema(closes, cfg.trend_ema)
+    atr = compute_atr(highs, lows, closes, 14)
 
     direction = 0
     entries: list[tuple[float, float]] = []
@@ -341,27 +324,27 @@ def simulate_ig_burst_fast(b: CachedBars, cfg: BurstConfig) -> SimResult:
         close_px = mark_bid if side > 0 else (mark_bid + cfg.spread_usd)
         return sum((close_px - px) * side * lot * 100.0 for px, lot in legs)
 
-    n = len(b.times)
+    n = len(df)
     start_idx = max(cfg.trend_ema + 5, cfg.lookback + 5, 60)
-    split_ts = int(b.times[start_idx + (n - start_idx) // 2])
+    split_ts = int(times[start_idx + (n - start_idx) // 2])
 
     for i in range(start_idx, n):
-        day_id = int(b.day_ids[i])
+        day_id = int(times[i] // 86400)
         if day_id != day_key_cur:
             day_key_cur = day_id
             sl_today = 0
 
         if direction != 0:
             if direction > 0:
-                worst_pnl = basket_pnl(b.lows[i], direction, entries)
-                best_pnl = basket_pnl(b.highs[i], direction, entries)
+                worst_pnl = basket_pnl(lows[i], direction, entries)
+                best_pnl = basket_pnl(highs[i], direction, entries)
             else:
-                worst_pnl = basket_pnl(b.highs[i], direction, entries)
-                best_pnl = basket_pnl(b.lows[i], direction, entries)
+                worst_pnl = basket_pnl(highs[i], direction, entries)
+                best_pnl = basket_pnl(lows[i], direction, entries)
 
             active_sl = max(-sl_usd, trail_floor)
             if worst_pnl <= active_sl:
-                trades.append((int(b.times[i]), active_sl, len(entries)))
+                trades.append((int(times[i]), active_sl, len(entries)))
                 if active_sl < 0:
                     sl_today += 1
                 direction = 0
@@ -370,27 +353,27 @@ def simulate_ig_burst_fast(b: CachedBars, cfg: BurstConfig) -> SimResult:
                 continue
 
             if best_pnl >= tp_usd:
-                trades.append((int(b.times[i]), tp_usd, len(entries)))
+                trades.append((int(times[i]), tp_usd, len(entries)))
                 direction = 0
                 entries = []
                 last_close_bar = i
                 continue
 
-            close_pnl = basket_pnl(b.closes[i], direction, entries)
+            close_pnl = basket_pnl(closes[i], direction, entries)
             if close_pnl > peak_pnl:
                 peak_pnl = close_pnl
             if peak_pnl >= trail_start_usd:
                 trail_floor = max(trail_floor, peak_pnl - trail_dist_usd)
             continue
 
-        if cfg.skip_monday and b.weekdays[i] == 0:
+        if cfg.skip_monday and weekdays[i] == 0:
             continue
         if cfg.max_sl_per_day > 0 and sl_today >= cfg.max_sl_per_day:
             continue
         if i - last_close_bar < cfg.cooldown_bars:
             continue
-        hr = int(b.hours[i])
-        if hr < cfg.session_start or hr > cfg.session_end:
+        # Active London/NY session window for clean momentum scalping
+        if hours[i] < 7 or hours[i] > 19:
             continue
 
         a1 = atr[i - 1]
@@ -399,187 +382,97 @@ def simulate_ig_burst_fast(b: CachedBars, cfg: BurstConfig) -> SimResult:
 
         sig = 0
         if cfg.entry_style == "breakout":
-            hi_prev = np.max(b.highs[i - cfg.lookback - 1 : i - 1])
-            lo_prev = np.min(b.lows[i - cfg.lookback - 1 : i - 1])
-            if b.closes[i - 1] > hi_prev and ema_f[i - 1] > ema_s[i - 1] > ema_t[i - 1]:
+            hi_prev = np.max(highs[i - cfg.lookback - 1 : i - 1])
+            lo_prev = np.min(lows[i - cfg.lookback - 1 : i - 1])
+            if closes[i - 1] > hi_prev and ema_f[i - 1] > ema_s[i - 1] > ema_t[i - 1]:
                 sig = 1
-            elif b.closes[i - 1] < lo_prev and ema_f[i - 1] < ema_s[i - 1] < ema_t[i - 1]:
+            elif closes[i - 1] < lo_prev and ema_f[i - 1] < ema_s[i - 1] < ema_t[i - 1]:
                 sig = -1
         elif cfg.entry_style == "ema_impulse":
-            body = b.closes[i - 1] - b.opens[i - 1]
-            if body > cfg.impulse_atr_mult * a1 and b.closes[i - 1] > ema_f[i - 1] > ema_s[i - 1] > ema_t[i - 1]:
+            body = closes[i - 1] - opens[i - 1]
+            if body > 0.6 * a1 and closes[i - 1] > ema_f[i - 1] > ema_s[i - 1] > ema_t[i - 1]:
                 sig = 1
-            elif body < -cfg.impulse_atr_mult * a1 and b.closes[i - 1] < ema_f[i - 1] < ema_s[i - 1] < ema_t[i - 1]:
-                sig = -1
-        elif cfg.entry_style == "ema_pullback":
-            if ema_f[i - 1] > ema_s[i - 1] > ema_t[i - 1] and b.lows[i - 1] <= ema_f[i - 1] and b.closes[i - 1] > ema_f[i - 1] and b.closes[i - 1] > b.opens[i - 1]:
-                sig = 1
-            elif ema_f[i - 1] < ema_s[i - 1] < ema_t[i - 1] and b.highs[i - 1] >= ema_f[i - 1] and b.closes[i - 1] < ema_f[i - 1] and b.closes[i - 1] < b.opens[i - 1]:
+            elif body < -0.6 * a1 and closes[i - 1] < ema_f[i - 1] < ema_s[i - 1] < ema_t[i - 1]:
                 sig = -1
 
         if sig != 0:
             direction = sig
-            ref_px = b.opens[i]
+            ref_px = opens[i]
             entries = []
             for k in range(cfg.burst_orders):
                 stagger = k * 0.05 * sig
                 exec_px = (ref_px + cfg.spread_usd + stagger) if sig > 0 else (ref_px + stagger)
                 entries.append((exec_px, cfg.lot_per_order))
             total_lots = cfg.burst_orders * cfg.lot_per_order
-            tp_usd = max(4.0, a1 * cfg.tp_atr_mult * total_lots * 100.0)
-            sl_usd = max(7.0, a1 * cfg.sl_atr_mult * total_lots * 100.0)
+            tp_usd = max(5.0, a1 * cfg.tp_atr_mult * total_lots * 100.0)
+            sl_usd = max(8.0, a1 * cfg.sl_atr_mult * total_lots * 100.0)
             trail_start_usd = a1 * cfg.trail_start_atr * total_lots * 100.0
             trail_dist_usd = a1 * cfg.trail_dist_atr * total_lots * 100.0
             peak_pnl = 0.0
             trail_floor = -1e9
 
-    return summarize(cfg.name, trades, split_ts, b.trading_days)
+    return summarize(cfg.name, trades, split_ts)
 
 
-def print_pair_table(title: str, rows: list[tuple[SimResult, SimResult]]) -> None:
+def print_table(title: str, results: list[SimResult]) -> None:
     print(f"\n=== {title} ===")
-    hdr = (
-        f"{'Config':<38} | {'TrBskt':>6} {'/Day':>4} {'TrWR':>5} {'TrPF':>5} {'TrNet$':>8} {'TrDD$':>6} "
-        f"| {'OOSBsk':>6} {'/Day':>4} {'OOSWR':>5} {'OOSPF':>5} {'OOSNet$':>8} {'OOSDD$':>6}"
-    )
-    print(hdr)
-    print("-" * len(hdr))
-    for tr, oos in rows:
+    header = f"{'Config':<40} {'Bskt':>4} {'WR%':>6} {'Net$':>8} {'H1$':>8} {'H2$':>8} {'MaxDD$':>7} {'WDay$':>7} {'PF':>5} {'L4':>3}"
+    print(header)
+    print("-" * len(header))
+    for r in results:
         print(
-            f"{tr.name:<38} | {tr.baskets:>6} {tr.baskets_per_day:>4.1f} {tr.winrate_pct:>4.1f}% {tr.profit_factor:>5.2f} {tr.net_usd:>+8.1f} {tr.max_dd_usd:>6.1f} "
-            f"| {oos.baskets:>6} {oos.baskets_per_day:>4.1f} {oos.winrate_pct:>4.1f}% {oos.profit_factor:>5.2f} {oos.net_usd:>+8.1f} {oos.max_dd_usd:>6.1f}"
+            f"{r.name:<40} {r.baskets:>4} {r.winrate_pct:>5.1f}% {r.net_usd:>+8.1f} "
+            f"{r.h1_usd:>+8.1f} {r.h2_usd:>+8.1f} {r.max_dd_usd:>7.1f} {r.worst_day_usd:>+7.1f} "
+            f"{r.profit_factor:>5.2f} {r.l4_hits:>3}"
         )
 
 
-def run_m5_tune() -> None:
+def main() -> None:
     if not mt5.initialize():
         raise RuntimeError("Could not initialize MT5")
     try:
-        df_m5 = fetch_rates("XAUUSDc", mt5.TIMEFRAME_M5, 80000)
+        df_m15_all = fetch_rates("XAUUSDc", mt5.TIMEFRAME_M15, 20000)
+        df_m5_all = fetch_rates("XAUUSDc", mt5.TIMEFRAME_M5, 20000)
     finally:
         mt5.shutdown()
 
-    split_dt = pd.Timestamp("2026-07-01", tz="UTC")
-    df_tr = df_m5[df_m5["dt"] < split_dt].reset_index(drop=True)
-    df_oos = df_m5[df_m5["dt"] >= split_dt].reset_index(drop=True)
+    cut_3m = pd.Timestamp("2026-09-20", tz="UTC")
+    cut_6m = pd.Timestamp("2026-07-01", tz="UTC")
+    df_m15_3m = df_m15_all[df_m15_all["dt"] >= cut_3m].reset_index(drop=True)
+    df_m15_6m = df_m15_all[df_m15_all["dt"] >= cut_6m].reset_index(drop=True)
+    df_m5_3m = df_m5_all[df_m5_all["dt"] >= cut_3m].reset_index(drop=True)
 
-    b_tr = CachedBars(df_tr)
-    b_oos = CachedBars(df_oos)
-    atr_all = compute_atr(df_m5["high"].to_numpy(), df_m5["low"].to_numpy(), df_m5["close"].to_numpy(), 14)
-    print(
-        f"M5 Data: Train={len(df_tr)} bars ({df_tr['dt'].iloc[0].date()}..{df_tr['dt'].iloc[-1].date()}, {b_tr.trading_days}d) | "
-        f"Blind OOS={len(df_oos)} bars ({df_oos['dt'].iloc[0].date()}..{df_oos['dt'].iloc[-1].date()}, {b_oos.trading_days}d)"
-    )
-    print(
-        f"M5 ATR(14): p25=${np.nanpercentile(atr_all,25):.2f} median=${np.nanmedian(atr_all):.2f} "
-        f"p75=${np.nanpercentile(atr_all,75):.2f} p90=${np.nanpercentile(atr_all,90):.2f}"
-    )
+    # Test Bar-Close-Confirmed Recovery + Level-1 Runner/Trailing TP!
+    grid_cfgs = [
+        GridConfig("M15_Pure_RSI30_70_S4_L1TP12_SL55", "M15", 14, 30, 70, False, 0, 0, 0.01, 2.0, 4, 4.0, True, 12.0, 6.0, 3.0, 2.0, 55.0, 1, True),
+        GridConfig("M15_Hook_RSI30_70_S4_L1TP14_SL55", "M15", 14, 30, 70, True, 0, 0, 0.01, 2.0, 4, 4.0, True, 14.0, 7.0, 3.0, 2.0, 55.0, 1, True),
+        GridConfig("M15_Hook_RSI28_72_S5_L1TP16_SL65", "M15", 14, 28, 72, True, 0, 0, 0.01, 2.0, 4, 5.0, True, 16.0, 8.0, 3.5, 2.5, 65.0, 1, True),
+        GridConfig("M15_EMA200_RSI38_62_S4_L1TP15_SL55", "M15", 14, 38, 62, True, 200, 12.0, 0.01, 2.0, 4, 4.0, True, 15.0, 7.0, 3.0, 2.0, 55.0, 1, True),
+        GridConfig("M15_EMA200_RSI42_58_S5_L1TP18_SL55", "M15", 14, 42, 58, True, 200, 12.0, 0.01, 2.0, 4, 5.0, True, 18.0, 8.0, 3.5, 2.5, 55.0, 1, True),
+        GridConfig("M15_EMA200_RSI45_55_S6_L1TP20_SL55", "M15", 14, 45, 55, True, 200, 14.0, 0.01, 2.0, 4, 6.0, True, 20.0, 9.0, 4.0, 2.5, 55.0, 1, True),
+        GridConfig("M5_Pure_RSI25_75_S4_L1TP10_SL55", "M5", 14, 25, 75, False, 0, 0, 0.01, 2.0, 4, 4.0, True, 10.0, 5.0, 2.5, 2.0, 55.0, 1, True),
+        GridConfig("M5_Hook_RSI25_75_S4_L1TP12_SL55", "M5", 14, 25, 75, True, 0, 0, 0.01, 2.0, 4, 4.0, True, 12.0, 6.0, 2.5, 2.0, 55.0, 1, True),
+        GridConfig("M5_EMA200_RSI35_65_S4_L1TP12_SL55", "M5", 14, 35, 65, True, 200, 8.0, 0.01, 2.0, 4, 4.0, True, 12.0, 6.0, 2.5, 2.0, 55.0, 1, True),
+        GridConfig("M5_EMA200_RSI40_60_S5_L1TP15_SL55", "M5", 14, 40, 60, True, 200, 9.0, 0.01, 2.0, 4, 5.0, True, 15.0, 7.0, 3.0, 2.0, 55.0, 1, True),
+    ]
 
-    # 1) High-Frequency M5 Relick RSI Grid Sweep
-    grid_candidates: list[GridConfig] = []
-    for rsi_p, buy_lv, sell_lv in [(7, 30, 70), (7, 35, 65), (10, 35, 65), (10, 40, 60), (14, 38, 62), (14, 42, 58)]:
-        for ema_p in [100, 200]:
-            for step_u, l1_tp, tr_s, tr_d in [
-                (3.0, 9.0, 4.5, 2.0),
-                (3.5, 11.0, 5.5, 2.5),
-                (4.0, 12.0, 6.0, 2.5),
-                (4.5, 14.0, 6.5, 3.0),
-            ]:
-                for atr_cap in [6.5, 8.0]:
-                    name = f"M5_R{rsi_p}_{buy_lv}_E{ema_p}_S{step_u}_TP{l1_tp:.0f}_A{atr_cap}"
-                    grid_candidates.append(
-                        GridConfig(
-                            name=name,
-                            tf="M5",
-                            rsi_period=rsi_p,
-                            rsi_buy=float(buy_lv),
-                            rsi_sell=float(sell_lv),
-                            confirm_crossback=True,
-                            trend_ema_period=ema_p,
-                            max_atr_usd=atr_cap,
-                            base_lot=0.01,
-                            martingale_mult=2.0,
-                            max_levels=4,
-                            step_usd=step_u,
-                            add_on_bar_close_only=True,
-                            l1_tp_usd=l1_tp,
-                            l1_trail_start_usd=tr_s,
-                            l1_trail_dist_usd=tr_d,
-                            recovery_tp_usd=1.5,
-                            hard_basket_sl_usd=55.0,
-                            max_sl_per_day=1,
-                            skip_monday=True,
-                        )
-                    )
+    res_3m = [simulate_relick_grid(df_m15_3m if c.tf == "M15" else df_m5_3m, c) for c in grid_cfgs]
+    print_table("[3-MONTH] BAR-CONFIRMED RELICK RSI GRID + L1 RUNNER TRAIL", res_3m)
 
-    # Evaluate on Train first, sort by Train PF * sqrt(freq), then check Blind OOS!
-    grid_scored: list[tuple[float, GridConfig, SimResult]] = []
-    for cfg in grid_candidates:
-        r_tr = simulate_relick_grid_fast(b_tr, cfg)
-        if r_tr.baskets_per_day >= 1.2 and r_tr.net_usd > 0:
-            score = r_tr.profit_factor * min(r_tr.baskets_per_day, 5.0) ** 0.35
-            grid_scored.append((score, cfg, r_tr))
-    grid_scored.sort(key=lambda x: x[0], reverse=True)
+    res_6m = [simulate_relick_grid(df_m15_6m, c) for c in grid_cfgs if c.tf == "M15"]
+    print_table("[6-MONTH M15] BAR-CONFIRMED RELICK RSI GRID + L1 RUNNER TRAIL", res_6m)
 
-    # Show top 12 Train winners evaluated on Blind OOS (plus a few baseline high-freq configs if fewer than 12)
-    top_grid = grid_scored[:14]
-    if len(top_grid) < 8:
-        all_tr = [(simulate_relick_grid_fast(b_tr, c), c) for c in grid_candidates]
-        all_tr.sort(key=lambda x: x[0].profit_factor, reverse=True)
-        top_grid = [(r.profit_factor, c, r) for r, c in all_tr[:14]]
-
-    grid_rows = [(r_tr, simulate_relick_grid_fast(b_oos, cfg)) for _, cfg, r_tr in top_grid]
-    print_pair_table("MODE 1 (M5 HIGH-FREQ RELICK RSI GRID): TRAIN vs BLIND OOS", grid_rows)
-
-    # 2) High-Frequency M5 IG-Reel Multi-Order Burst Sweep (3x0.01 & 5x0.01)
-    burst_candidates: list[BurstConfig] = []
-    for style in ["ema_impulse", "breakout", "ema_pullback"]:
-        for lb_or_imp in ([8, 12, 16] if style == "breakout" else [0.55, 0.75, 0.95] if style == "ema_impulse" else [0.0]):
-            for tp_m, sl_m, ts_m, td_m in [
-                (2.2, 1.1, 0.9, 0.6),
-                (2.6, 1.2, 1.0, 0.65),
-                (3.0, 1.2, 1.1, 0.7),
-                (2.0, 1.0, 0.8, 0.5),
-            ]:
-                for cd in [3, 6]:
-                    tag = f"L{lb_or_imp}" if style == "breakout" else (f"I{lb_or_imp}" if style == "ema_impulse" else "PB")
-                    name = f"M5B_{style[:3]}_{tag}_TP{tp_m}_SL{sl_m}_CD{cd}"
-                    burst_candidates.append(
-                        BurstConfig(
-                            name=name,
-                            tf="M5",
-                            burst_orders=5,
-                            lot_per_order=0.01,
-                            fast_ema=9,
-                            slow_ema=21,
-                            trend_ema=50,
-                            entry_style=style,  # type: ignore[arg-type]
-                            lookback=int(lb_or_imp) if style == "breakout" else 12,
-                            impulse_atr_mult=float(lb_or_imp) if style == "ema_impulse" else 0.6,
-                            tp_atr_mult=tp_m,
-                            sl_atr_mult=sl_m,
-                            trail_start_atr=ts_m,
-                            trail_dist_atr=td_m,
-                            max_sl_per_day=1,
-                            skip_monday=True,
-                            session_start=7,
-                            session_end=19,
-                            cooldown_bars=cd,
-                        )
-                    )
-
-    burst_tr_all = [(simulate_ig_burst_fast(b_tr, c), c) for c in burst_candidates]
-    burst_tr_all.sort(key=lambda x: (x[0].profit_factor if x[0].baskets_per_day >= 1.2 else 0.0), reverse=True)
-    burst_rows = [(r_tr, simulate_ig_burst_fast(b_oos, cfg)) for r_tr, cfg in burst_tr_all[:14]]
-    print_pair_table("MODE 2 (M5 HIGH-FREQ IG-REEL BURST 5x0.01): TRAIN vs BLIND OOS", burst_rows)
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--mode", choices=["m5-tune"], default="m5-tune")
-    args = parser.parse_args()
-    if args.mode == "m5-tune":
-        run_m5_tune()
+    burst_cfgs = [
+        BurstConfig("IGBurst_M15_5x0.01_BO12_TP2.4_SL1.2", "M15", 5, 0.01, 9, 21, 50, "breakout", 12, 2.4, 1.2, 1.0, 0.7),
+        BurstConfig("IGBurst_M15_5x0.01_BO16_TP2.8_SL1.2", "M15", 5, 0.01, 9, 21, 50, "breakout", 16, 2.8, 1.2, 1.1, 0.7),
+        BurstConfig("IGBurst_M15_5x0.01_Imp_TP2.4_SL1.2", "M15", 5, 0.01, 9, 21, 50, "ema_impulse", 12, 2.4, 1.2, 1.0, 0.7),
+        BurstConfig("IGBurst_M5_5x0.01_BO16_TP2.6_SL1.2", "M5", 5, 0.01, 9, 21, 50, "breakout", 16, 2.6, 1.2, 1.0, 0.7),
+        BurstConfig("IGBurst_M5_5x0.01_Imp_TP2.4_SL1.2", "M5", 5, 0.01, 9, 21, 50, "ema_impulse", 12, 2.4, 1.2, 1.0, 0.7),
+    ]
+    res_b3 = [simulate_ig_burst(df_m15_3m if c.tf == "M15" else df_m5_3m, c) for c in burst_cfgs]
+    print_table("[3-MONTH] IG REEL-STYLE MULTI-ORDER SCALP BURST (5 x 0.01)", res_b3)
+    res_b6 = [simulate_ig_burst(df_m15_6m, c) for c in burst_cfgs if c.tf == "M15"]
+    print_table("[6-MONTH M15] IG REEL-STYLE MULTI-ORDER SCALP BURST (5 x 0.01)", res_b6)
 
 
 if __name__ == "__main__":

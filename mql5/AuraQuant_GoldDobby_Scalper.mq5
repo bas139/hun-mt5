@@ -1,27 +1,25 @@
 //+------------------------------------------------------------------+
 //|                                AuraQuant_GoldDobby_Scalper.mq5   |
 //|  Dual-Mode Gold (XAUUSD / XAUUSDm) EA for MT5 Demo Testing       |
-//|  v1.10: Supports BOTH M15 & High-Frequency M5 (ATR-Adaptive +    |
-//|         Macro EMA600 H1 Guard + Pure Chandelier Trail Burst)     |
-//|  Mode 1: Relick/Dobby RSI Martingale Grid + 2-Level Exit         |
-//|          ("L1 Runner + Trail / L2+ Quick Recovery Close")        |
+//|  Mode 1: Relick/Dobby M15 RSI(14) + EMA200 + 4-Lvl Martingale    |
+//|          2-Level Exit ("L1 Runner + Trail / L2+ Quick Exit")     |
 //|  Mode 2: IG-Reel Style Multi-Order Scalp Burst (N x micro-lots)  |
-//|          Donchian Breakout + Chandelier Trail + Hard Basket SL   |
-//|  Guardrails: Demo-First Lock, 1-2 SL/Day Breaker, No-Monday,     |
+//|          EMA(9/21/50) Breakout + ATR Trailing + Hard Basket SL   |
+//|  Guardrails: Demo-First Lock, 1-SL/Day Breaker, No-Monday,       |
 //|              MT5 Native USD High-Impact News Pause, Spread Cap,  |
 //|              Duplicate-Instance Lock, Retry Close-All            |
 //+------------------------------------------------------------------+
 #property copyright "AuraQuant MT5"
-#property version   "1.10"
+#property version   "1.00"
 #property strict
 
 #include <Trade\Trade.mqh>
 
-#define AQ_DOBBY_VERSION "GoldDobby_1.10"
+#define AQ_DOBBY_VERSION "GoldDobby_1.00"
 
 enum ENUM_BOT_MODE
 {
-   MODE_RELICK_RSI_GRID = 0, // Mode 1: Relick RSI Martingale Grid (M15 / M5 Adaptive)
+   MODE_RELICK_RSI_GRID = 0, // Mode 1: Relick RSI(14) Martingale Grid (M15 Recommended)
    MODE_IG_SCALP_BURST  = 1  // Mode 2: IG-Reel Multi-Order Scalp Burst (Stacked Orders)
 };
 
@@ -33,63 +31,49 @@ input long          InpMagicNumber      = 202699; // Magic Number (unique per ch
 input int           InpMaxSpreadPoints  = 400;    // Max Spread in points (400 pts = $0.40 on 3-digit XAUUSDm)
 input int           InpSlippagePoints   = 50;     // Max execution slippage in points
 
-//--- 2. Mode 1: Relick/Dobby RSI Martingale Grid
-input group "=== 2. Mode 1: Relick RSI Martingale Grid ==="
-input int           InpRsiPeriod        = 14;     // RSI Period (M15=14 | M5 High-Freq=10)
-input double        InpRsiBuyLevel      = 38.0;   // RSI Oversold BUY trigger (38 w/ EMA | 30 pure Relick)
-input double        InpRsiSellLevel     = 62.0;   // RSI Overbought SELL trigger (62 w/ EMA | 70 pure Relick)
+//--- 2. Relick/Dobby Mode (RSI Martingale Grid + 2-Level Exit)
+input group "=== 2. Mode 1: Relick RSI(14) Martingale Grid ==="
+input int           InpRsiPeriod        = 14;     // RSI Period (M15 recommended)
+input double        InpRsiBuyLevel      = 38.0;   // RSI Oversold BUY trigger (38 w/ EMA200 | 30 pure Relick)
+input double        InpRsiSellLevel     = 62.0;   // RSI Overbought SELL trigger (62 w/ EMA200 | 70 pure Relick)
 input bool          InpUseRsiHook       = true;   // Wait for RSI crossback hook (avoids falling knives)
-input int           InpTrendEmaPeriod   = 200;    // Trend EMA Filter (200 = validated | 0 = off)
-input int           InpMacroEmaPeriod   = 0;      // Macro HTF EMA Guard (M5=600 ~H1 EMA50 | M15=0 off)
-input double        InpMaxAtrPrice      = 11.0;   // Fixed Max ATR($) cap (used when InpMaxAtrPercent=0)
-input double        InpMaxAtrPercent    = 0.0;    // Regime-invariant Max ATR (% of price, e.g. 0.22 for M5; 0=off)
+input int           InpTrendEmaPeriod   = 200;    // Trend EMA Filter (200 = validated | 0 = Pure Relick off)
+input double        InpMaxAtrPrice      = 11.0;   // Max M15 ATR($) to enter new basket (0 = off, skips spikes)
 input double        InpBaseLot          = 0.01;   // Level-1 Base Lot (0.01 for $200-$500 Demo)
 input double        InpMartingaleMult   = 2.0;    // Recovery Lot Multiplier (2.0 -> 0.01, 0.02, 0.04, 0.08)
 input int           InpMaxGridLevels    = 4;      // Max Recovery Levels in Basket (Relick = 4)
+input double        InpGridStepPrice    = 5.0;    // Grid Step distance in Gold price ($5.00 adverse move)
 input bool          InpAddOnNewBarOnly  = true;   // Add at most 1 recovery leg per new closed bar (anti-crash)
-input bool          InpUseAtrAdaptive   = false;  // true = scale Step/TP/Trail/SL by ATR(14) (recommended on M5)
-// Fixed-currency Mode 1 targets (used when InpUseAtrAdaptive = false)
-input double        InpGridStepPrice    = 5.0;    // [Fixed] Grid Step distance in Gold price ($5.00)
-input double        InpL1TakeProfitAcc  = 18.0;   // [Fixed] Level-1 Runner TP (Account Currency)
-input double        InpL1TrailStartAcc  = 8.0;    // [Fixed] Level-1 Trail Activation (Account Currency, 0=off)
-input double        InpL1TrailDistAcc   = 3.5;    // [Fixed] Level-1 Trail Lock Distance (Account Currency)
-input double        InpRecoveryTpAcc    = 2.0;    // [Fixed] Level-2+ Recovery Quick Exit TP (Account Currency)
-input double        InpHardBasketSlAcc  = 55.0;   // [Fixed] Hard Basket Stop-Loss (Account Currency, Relick=$55)
-// ATR-adaptive Mode 1 multipliers (used when InpUseAtrAdaptive = true)
-input double        InpGridStepAtrMult  = 1.0;    // [ATR] Grid Step (x ATR14 price)
-input double        InpL1TpAtrMult      = 4.0;    // [ATR] Level-1 Runner TP (x ATR14 x BaseLot value)
-input double        InpL1TrailStartAtr  = 1.8;    // [ATR] Level-1 Trail Start (x ATR14 x BaseLot value)
-input double        InpL1TrailDistAtr   = 1.0;    // [ATR] Level-1 Trail Distance (x ATR14 x BaseLot value)
-input double        InpRecTpAtrMult     = 0.45;   // [ATR] Recovery Quick Exit TP (x ATR14 x BaseLot value)
-input double        InpHardSlAtrMult    = 12.0;   // [ATR] Hard Basket SL (x ATR14 x BaseLot value, ~12x$5=$60)
-input int           InpGridSessionStart = 0;      // Mode 1 Session Start Hour (Server/UTC: 0=All, 7=London)
-input int           InpGridSessionEnd   = 23;     // Mode 1 Session End Hour (Server/UTC: 23=All, 19=NY)
+input double        InpL1TakeProfitAcc  = 18.0;   // Level-1 Runner TP (Account Currency, e.g. $18 USD)
+input double        InpL1TrailStartAcc  = 8.0;    // Level-1 Trail Activation (Account Currency, 0 = off)
+input double        InpL1TrailDistAcc   = 3.5;    // Level-1 Trail Lock Distance (Account Currency)
+input double        InpRecoveryTpAcc    = 2.0;    // Level-2+ Recovery Quick Close TP (Account Currency)
+input double        InpHardBasketSlAcc  = 55.0;   // Hard Basket Stop-Loss (Account Currency, Relick = $55)
 
-//--- 3. Mode 2: IG-Reel Style Multi-Order Scalp Burst
+//--- 3. IG-Reel Style Mode (Multi-Order Breakout Scalp Burst)
 input group "=== 3. Mode 2: IG-Reel Multi-Order Scalp Burst ==="
-input int           InpBurstOrderCount  = 5;      // Simultaneous Stacked Micro-Orders (M5=3, M15=5)
+input int           InpBurstOrderCount  = 5;      // Simultaneous Stacked Micro-Orders (e.g. 5 x 0.01)
 input double        InpBurstLotPerOrder = 0.01;   // Lot Size per Stacked Order
-input int           InpBurstFastEma     = 9;      // Fast EMA (M15=9 | M5=15)
-input int           InpBurstSlowEma     = 21;     // Slow EMA (M15=21 | M5=60)
-input int           InpBurstTrendEma    = 50;     // Mid Trend EMA (M15=50 | M5=0 when using MacroEma)
-input int           InpBurstMacroEma    = 0;      // Macro HTF EMA Guard (M5=600 ~H1 EMA50 | M15=0 off)
-input int           InpBurstLookback    = 16;     // Breakout Lookback Bars (M15=16 | M5=24)
-input double        InpBurstTpAtrMult   = 2.8;    // Basket TP (x ATR14; 0 = Pure Chandelier Trail, no cap!)
-input double        InpBurstSlAtrMult   = 1.2;    // Hard Basket SL (x ATR14; M5=2.0)
-input double        InpBurstTrailStart  = 1.1;    // Basket Trail Activation (x ATR14; M5=1.5)
-input double        InpBurstTrailDist   = 0.7;    // Basket Trail Lock Distance (x ATR14; M5=1.1)
-input int           InpBurstSessionStart= 7;      // Active Session Start Hour (Server/UTC, 0=All, 7=London)
-input int           InpBurstSessionEnd  = 19;     // Active Session End Hour (Server/UTC, 23=All, 19=NY)
-input int           InpBurstCooldownBars= 6;      // Cooldown Bars after Burst Close (M15=6 | M5=3)
+input int           InpBurstFastEma     = 9;      // Fast EMA
+input int           InpBurstSlowEma     = 21;     // Slow EMA
+input int           InpBurstTrendEma    = 50;     // Trend EMA
+input int           InpBurstLookback    = 16;     // Breakout Lookback Bars (M15 = 16 bars / 4h)
+input double        InpBurstTpAtrMult   = 2.8;    // Basket TP (x ATR14)
+input double        InpBurstSlAtrMult   = 1.2;    // Hard Basket SL (x ATR14)
+input double        InpBurstTrailStart  = 1.1;    // Basket Trail Activation (x ATR14)
+input double        InpBurstTrailDist   = 0.7;    // Basket Trail Lock Distance (x ATR14)
+input int           InpBurstSessionStart= 7;      // Active Session Start Hour (Server/UTC, 7 = London)
+input int           InpBurstSessionEnd  = 19;     // Active Session End Hour (Server/UTC, 19 = NY)
+input int           InpBurstCooldownBars= 6;      // Cooldown Bars after Burst Basket Close
 
 //--- 4. Relick Survival Filters (Circuit Breaker, Schedule & News)
 input group "=== 4. Survival Filters & Schedule ==="
-input int           InpMaxSlPerDay      = 1;      // Max Basket SL Hits per Day (Relick=1 | M5 Burst=2 | 0=off)
+input int           InpMaxSlPerDay      = 1;      // Max Basket SL Hits per Day (Relick 1-and-Done = 1, 0=off)
 input bool          InpSkipMonday       = true;   // Skip Mondays (Relick final upgrade)
 input bool          InpUseUsdNewsFilter = true;   // Auto-pause new entries near High-Impact USD News (CPI/NFP/FOMC)
 input int           InpNewsBeforeMin    = 60;     // Pause minutes BEFORE High-Impact USD news
 input int           InpNewsAfterMin     = 60;     // Pause minutes AFTER High-Impact USD news
-input bool          InpManualPause      = false;  // Manual Pause Switch (still manages open basket)
+input bool          InpManualPause      = false;  // Manual Pause Switch (e.g. CPI day pause, still manages open basket)
 
 //--- 5. HUD & Logging
 input group "=== 5. Chart HUD & Notifications ==="
@@ -98,14 +82,12 @@ input bool          InpPushNotify       = false;  // Send MT5 Mobile Push on Ent
 
 //--- Runtime State
 CTrade   g_trade;
-int      g_hRsi        = INVALID_HANDLE;
-int      g_hAtr        = INVALID_HANDLE;
-int      g_hEmaTrend   = INVALID_HANDLE;
-int      g_hEmaMacro   = INVALID_HANDLE;
-int      g_hBurstF     = INVALID_HANDLE;
-int      g_hBurstS     = INVALID_HANDLE;
-int      g_hBurstT     = INVALID_HANDLE;
-int      g_hBurstMacro = INVALID_HANDLE;
+int      g_hRsi      = INVALID_HANDLE;
+int      g_hAtr      = INVALID_HANDLE;
+int      g_hEmaTrend = INVALID_HANDLE;
+int      g_hBurstF   = INVALID_HANDLE;
+int      g_hBurstS   = INVALID_HANDLE;
+int      g_hBurstT   = INVALID_HANDLE;
 
 bool     g_isTester       = false;
 bool     g_isVisual       = false;
@@ -125,16 +107,7 @@ int      g_basketDir      = 0;       // +1 BUY, -1 SELL, 0 flat
 double   g_lastEntryPrice = 0.0;
 double   g_basketPeakAcc  = 0.0;
 double   g_basketTrailAcc = -1e9;
-
-// Dynamic / Locked Targets for Active Basket
-double   g_actGridStepPx  = 5.0;
-double   g_actL1TpAcc     = 18.0;
-double   g_actL1TrStart   = 8.0;
-double   g_actL1TrDist    = 3.5;
-double   g_actRecTpAcc    = 2.0;
-double   g_actHardSlAcc   = 55.0;
-
-double   g_burstTpAcc     = 0.0;     // 0.0 = pure Chandelier Trail (no cap)
+double   g_burstTpAcc     = 0.0;
 double   g_burstSlAcc     = 0.0;
 double   g_burstTrStart   = 0.0;
 double   g_burstTrDist    = 0.0;
@@ -205,33 +178,6 @@ int GetCurrentHour()
    return dt.hour;
 }
 
-bool IsHourInSession(int hr, int startHr, int endHr)
-{
-   if(startHr <= endHr) return (hr >= startHr && hr <= endHr);
-   return (hr >= startHr || hr <= endHr);
-}
-
-bool IsAtrAllowed(double atr1, double close1)
-{
-   if(atr1 <= 0.0 || close1 <= 0.0) return false;
-   if(InpMaxAtrPercent > 0.0)
-   {
-      double pct = (atr1 / close1) * 100.0;
-      if(pct > InpMaxAtrPercent)
-      {
-         g_lastActionMsg = StringFormat("พักเข้าออเดอร์: ATR %.2f%% > %.2f%%", pct, InpMaxAtrPercent);
-         return false;
-      }
-      return true;
-   }
-   if(InpMaxAtrPrice > 0.0 && atr1 > InpMaxAtrPrice)
-   {
-      g_lastActionMsg = StringFormat("พักเข้าออเดอร์: กราฟผันผวนสูง (ATR %.2f > %.2f)", atr1, InpMaxAtrPrice);
-      return false;
-   }
-   return true;
-}
-
 bool AcquireInstanceLock()
 {
    if(g_isTester) return true;
@@ -240,6 +186,7 @@ bool AcquireInstanceLock()
    if(GlobalVariableCheck(g_lockKey))
    {
       double prev = GlobalVariableGet(g_lockKey);
+      // If another chart refreshed this lock within the last 20 seconds, refuse duplicate!
       if((nowSec - prev) < 20.0 && (nowSec - prev) >= -5.0)
          return false;
    }
@@ -305,11 +252,11 @@ void UpdateUsdNewsStatus()
 //+------------------------------------------------------------------+
 struct BasketSnapshot
 {
-   int      count;
-   int      direction;       // +1 BUY, -1 SELL, 0 none
-   double   totalLots;
-   double   floatingAcc;     // profit + swap
-   double   lastOpenPrice;
+   int    count;
+   int    direction;       // +1 BUY, -1 SELL, 0 none
+   double totalLots;
+   double floatingAcc;     // profit + swap + commission (approx)
+   double lastOpenPrice;
    datetime lastOpenTime;
 };
 
@@ -331,10 +278,10 @@ void InspectBasket(BasketSnapshot &snap)
       if(PositionGetString(POSITION_SYMBOL) != _Symbol) continue;
       if(PositionGetInteger(POSITION_MAGIC) != InpMagicNumber) continue;
 
-      long ptype     = PositionGetInteger(POSITION_TYPE);
-      int dir        = (ptype == POSITION_TYPE_BUY) ? 1 : -1;
-      double vol     = PositionGetDouble(POSITION_VOLUME);
-      double pnl     = PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP);
+      long ptype = PositionGetInteger(POSITION_TYPE);
+      int dir = (ptype == POSITION_TYPE_BUY) ? 1 : -1;
+      double vol = PositionGetDouble(POSITION_VOLUME);
+      double pnl = PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP);
       datetime otime = (datetime)PositionGetInteger(POSITION_TIME);
       double oprice  = PositionGetDouble(POSITION_PRICE_OPEN);
 
@@ -422,6 +369,9 @@ void ResetBasketMemory()
    g_burstTrDist    = 0.0;
 }
 
+//+------------------------------------------------------------------+
+//| Indicator Read Helpers                                           |
+//+------------------------------------------------------------------+
 bool CopyBufVal(int handle, int shift, double &val)
 {
    if(handle == INVALID_HANDLE) return false;
@@ -431,52 +381,27 @@ bool CopyBufVal(int handle, int shift, double &val)
    return MathIsValidNumber(val);
 }
 
-void InitRelickBasketTargets(double atr1)
-{
-   if(InpUseAtrAdaptive && atr1 > 0.0)
-   {
-      double unitVal  = GetAccountCurrencyPerPriceUnit(NormalizeLots(InpBaseLot)) * atr1;
-      g_actGridStepPx = MathMax(2.0, atr1 * InpGridStepAtrMult);
-      g_actL1TpAcc    = MathMax(6.0, unitVal * InpL1TpAtrMult);
-      g_actL1TrStart  = unitVal * InpL1TrailStartAtr;
-      g_actL1TrDist   = unitVal * InpL1TrailDistAtr;
-      g_actRecTpAcc   = MathMax(1.0, unitVal * InpRecTpAtrMult);
-      g_actHardSlAcc  = MathMax(20.0, unitVal * InpHardSlAtrMult);
-   }
-   else
-   {
-      g_actGridStepPx = InpGridStepPrice;
-      g_actL1TpAcc    = InpL1TakeProfitAcc;
-      g_actL1TrStart  = InpL1TrailStartAcc;
-      g_actL1TrDist   = InpL1TrailDistAcc;
-      g_actRecTpAcc   = InpRecoveryTpAcc;
-      g_actHardSlAcc  = InpHardBasketSlAcc;
-   }
-}
-
 //+------------------------------------------------------------------+
-//| Mode 1: Relick/Dobby RSI Martingale Grid Management              |
+//| Mode 1: Relick/Dobby RSI(14) Martingale Grid Management          |
 //+------------------------------------------------------------------+
 void ManageRelickBasket(const BasketSnapshot &snap, bool isNewBar)
 {
+   // Recover state after terminal restart
    if(g_basketDir == 0)
    {
       g_basketDir      = snap.direction;
       g_lastEntryPrice = snap.lastOpenPrice;
-      double atr1 = 5.0;
-      CopyBufVal(g_hAtr, 1, atr1);
-      InitRelickBasketTargets(atr1);
    }
 
-   // 1. Hard Basket Stop-Loss (checked EVERY tick)
-   if(snap.floatingAcc <= -g_actHardSlAcc)
+   // 1. Hard Basket Stop-Loss (checked EVERY tick for maximum account protection)
+   if(snap.floatingAcc <= -InpHardBasketSlAcc)
    {
       double pnlSnap = snap.floatingAcc;
       if(CloseEntireBasket("HARD_BASKET_SL"))
       {
          g_slToday++;
          g_lastCloseBar = g_barCounter;
-         g_lastActionMsg = StringFormat("ตัดขาดทุน Hard SL (%.2f %s) | พักวันนี้ (%d/%d)", pnlSnap, g_accCurrency, g_slToday, InpMaxSlPerDay);
+         g_lastActionMsg = StringFormat("ตัดขาดทุน Hard SL (%.2f %s) | หยุดพักวันนี้ (%d/%d)", pnlSnap, g_accCurrency, g_slToday, InpMaxSlPerDay);
          PrintFormat("[%s] HARD BASKET SL HIT | lvl=%d pnl=%.2f %s | slToday=%d", AQ_DOBBY_VERSION, snap.count, pnlSnap, g_accCurrency, g_slToday);
          NotifyMobile(StringFormat("GoldDobby SL Hit: %.2f %s (Lvl %d) | Breaker %d/%d", pnlSnap, g_accCurrency, snap.count, g_slToday, InpMaxSlPerDay));
          ResetBasketMemory();
@@ -487,7 +412,8 @@ void ManageRelickBasket(const BasketSnapshot &snap, bool isNewBar)
    // 2. Two-Level Exit Logic ("ไม้แรกปล่อยวิ่ง / ไม้แก้รีบออก")
    if(snap.count == 1)
    {
-      if(snap.floatingAcc >= g_actL1TpAcc)
+      // Level 1: Runner TP
+      if(snap.floatingAcc >= InpL1TakeProfitAcc)
       {
          double pnlSnap = snap.floatingAcc;
          if(CloseEntireBasket("L1_RUNNER_TP"))
@@ -501,12 +427,13 @@ void ManageRelickBasket(const BasketSnapshot &snap, bool isNewBar)
          return;
       }
 
-      if(g_actL1TrStart > 0.0)
+      // Level 1: Profit Trailing Lock
+      if(InpL1TrailStartAcc > 0.0)
       {
          if(snap.floatingAcc > g_basketPeakAcc)
             g_basketPeakAcc = snap.floatingAcc;
-         if(g_basketPeakAcc >= g_actL1TrStart)
-            g_basketTrailAcc = MathMax(g_basketTrailAcc, g_basketPeakAcc - g_actL1TrDist);
+         if(g_basketPeakAcc >= InpL1TrailStartAcc)
+            g_basketTrailAcc = MathMax(g_basketTrailAcc, g_basketPeakAcc - InpL1TrailDistAcc);
 
          if(g_basketTrailAcc > -1e8 && snap.floatingAcc <= g_basketTrailAcc)
          {
@@ -525,7 +452,8 @@ void ManageRelickBasket(const BasketSnapshot &snap, bool isNewBar)
    }
    else
    {
-      if(snap.floatingAcc >= g_actRecTpAcc)
+      // Level 2..4 Recovery Mode: Close ENTIRE basket as soon as net PnL turns positive target!
+      if(snap.floatingAcc >= InpRecoveryTpAcc)
       {
          double pnlSnap = snap.floatingAcc;
          if(CloseEntireBasket("RECOVERY_QUICK_EXIT"))
@@ -545,23 +473,24 @@ void ManageRelickBasket(const BasketSnapshot &snap, bool isNewBar)
    {
       if(InpAddOnNewBarOnly && !isNewBar) return;
 
-      double curBid  = SymbolInfoDouble(_Symbol, SYMBOL_BID);
-      double curAsk  = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
-      double refNow  = (snap.direction > 0) ? curAsk : curBid;
+      double curBid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+      double curAsk = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+      double refNow = (snap.direction > 0) ? curAsk : curBid;
       double adverse = (snap.direction > 0) ? (snap.lastOpenPrice - refNow) : (refNow - snap.lastOpenPrice);
 
-      if(adverse >= g_actGridStepPx)
+      if(adverse >= InpGridStepPrice)
       {
-         if(snap.floatingAcc > -(g_actHardSlAcc * 0.88))
+         // Only add if still safely above Hard Basket SL
+         if(snap.floatingAcc > -(InpHardBasketSlAcc * 0.90))
          {
             double nextLot = InpBaseLot * MathPow(InpMartingaleMult, snap.count);
             string cmt = StringFormat("AQ_DOBBY_L%d", snap.count + 1);
             if(OpenSingleOrder(snap.direction, nextLot, cmt))
             {
                g_lastEntryPrice = refNow;
-               g_basketTrailAcc = -1e9;
+               g_basketTrailAcc = -1e9; // Disable L1 trail in recovery mode
                g_lastActionMsg = StringFormat("เปิดไม้แก้ L%d (%.2f lot) โหมดรีบออก", snap.count + 1, NormalizeLots(nextLot));
-               PrintFormat("[%s] RECOVERY ADD L%d | dir=%d lot=%.2f ref=%.3f step=%.2f", AQ_DOBBY_VERSION, snap.count + 1, snap.direction, NormalizeLots(nextLot), refNow, g_actGridStepPx);
+               PrintFormat("[%s] RECOVERY ADD L%d | dir=%d lot=%.2f ref=%.3f", AQ_DOBBY_VERSION, snap.count + 1, snap.direction, NormalizeLots(nextLot), refNow);
             }
          }
       }
@@ -570,15 +499,15 @@ void ManageRelickBasket(const BasketSnapshot &snap, bool isNewBar)
 
 void TryEnterRelickGrid()
 {
-   if(!IsHourInSession(GetCurrentHour(), InpGridSessionStart, InpGridSessionEnd))
-      return;
-
    double r1 = 0.0, r2 = 0.0, atr1 = 0.0;
-   double c1 = iClose(_Symbol, PERIOD_CURRENT, 1);
    if(!CopyBufVal(g_hRsi, 1, r1) || !CopyBufVal(g_hRsi, 2, r2) || !CopyBufVal(g_hAtr, 1, atr1))
       return;
 
-   if(!IsAtrAllowed(atr1, c1)) return;
+   if(InpMaxAtrPrice > 0.0 && atr1 > InpMaxAtrPrice)
+   {
+      g_lastActionMsg = StringFormat("พักเข้าออเดอร์: กราฟผันผวนสูง (ATR %.2f > %.2f)", atr1, InpMaxAtrPrice);
+      return;
+   }
 
    int sig = 0;
    if(InpUseRsiHook)
@@ -594,31 +523,15 @@ void TryEnterRelickGrid()
 
    if(sig == 0) return;
 
-   // Macro HTF EMA Guard (e.g. EMA600 on M5 = H1 EMA50) + optional Trend EMA stack
-   if(InpMacroEmaPeriod > 0 && g_hEmaMacro != INVALID_HANDLE)
-   {
-      double macro1 = 0.0;
-      if(!CopyBufVal(g_hEmaMacro, 1, macro1)) return;
-      if(sig == 1 && c1 < macro1)  return;
-      if(sig == -1 && c1 > macro1) return;
-
-      if(InpTrendEmaPeriod > 0 && g_hEmaTrend != INVALID_HANDLE)
-      {
-         double ema1 = 0.0;
-         if(!CopyBufVal(g_hEmaTrend, 1, ema1)) return;
-         if(sig == 1 && ema1 < macro1)  return;
-         if(sig == -1 && ema1 > macro1) return;
-      }
-   }
-   else if(InpTrendEmaPeriod > 0 && g_hEmaTrend != INVALID_HANDLE)
+   // Optional EMA(200) trend alignment filter
+   if(InpTrendEmaPeriod > 0 && g_hEmaTrend != INVALID_HANDLE)
    {
       double ema1 = 0.0;
+      double c1   = iClose(_Symbol, PERIOD_CURRENT, 1);
       if(!CopyBufVal(g_hEmaTrend, 1, ema1)) return;
       if(sig == 1 && c1 < ema1)  return;
       if(sig == -1 && c1 > ema1) return;
    }
-
-   InitRelickBasketTargets(atr1);
 
    if(OpenSingleOrder(sig, InpBaseLot, "AQ_DOBBY_L1"))
    {
@@ -627,8 +540,8 @@ void TryEnterRelickGrid()
       g_basketPeakAcc  = 0.0;
       g_basketTrailAcc = -1e9;
       g_basketsToday++;
-      g_lastActionMsg  = StringFormat("เปิดไม้แรก %s %.2f lot (RSI=%.1f | SL -%.1f)", (sig > 0 ? "BUY" : "SELL"), NormalizeLots(InpBaseLot), r1, g_actHardSlAcc);
-      PrintFormat("[%s] ENTRY L1 %s | lot=%.2f rsi1=%.2f atr=%.2f step=%.2f tp=%.1f sl=%.1f", AQ_DOBBY_VERSION, (sig > 0 ? "BUY" : "SELL"), NormalizeLots(InpBaseLot), r1, atr1, g_actGridStepPx, g_actL1TpAcc, g_actHardSlAcc);
+      g_lastActionMsg  = StringFormat("เปิดไม้แรก %s %.2f lot (RSI=%.1f)", (sig > 0 ? "BUY" : "SELL"), NormalizeLots(InpBaseLot), r1);
+      PrintFormat("[%s] ENTRY L1 %s | lot=%.2f rsi1=%.2f rsi2=%.2f atr=%.2f", AQ_DOBBY_VERSION, (sig > 0 ? "BUY" : "SELL"), NormalizeLots(InpBaseLot), r1, r2, atr1);
       NotifyMobile(StringFormat("GoldDobby Entry L1 %s %.2f (RSI %.1f)", (sig > 0 ? "BUY" : "SELL"), NormalizeLots(InpBaseLot), r1));
    }
 }
@@ -638,20 +551,21 @@ void TryEnterRelickGrid()
 //+------------------------------------------------------------------+
 void ManageIgBurstBasket(const BasketSnapshot &snap)
 {
-   if(g_burstSlAcc <= 0.0)
+   // Recover safe ATR targets if restarted mid-basket
+   if(g_burstSlAcc <= 0.0 || g_burstTpAcc <= 0.0)
    {
-      double atr1 = 5.0;
+      double atr1 = 8.0;
       CopyBufVal(g_hAtr, 1, atr1);
       double unitVal  = GetAccountCurrencyPerPriceUnit(snap.totalLots);
-      g_burstTpAcc    = (InpBurstTpAtrMult > 0.0 && InpBurstTpAtrMult < 50.0) ? MathMax(5.0, atr1 * InpBurstTpAtrMult * unitVal) : 0.0;
-      g_burstSlAcc    = MathMax(7.0, atr1 * InpBurstSlAtrMult * unitVal);
+      g_burstTpAcc    = MathMax(5.0, atr1 * InpBurstTpAtrMult * unitVal);
+      g_burstSlAcc    = MathMax(8.0, atr1 * InpBurstSlAtrMult * unitVal);
       g_burstTrStart  = atr1 * InpBurstTrailStart * unitVal;
       g_burstTrDist   = atr1 * InpBurstTrailDist * unitVal;
    }
 
    double activeStop = MathMax(-g_burstSlAcc, g_basketTrailAcc);
 
-   // 1. Stop / Chandelier Trailing Exit
+   // 1. Stop / Trailing Lock Exit
    if(snap.floatingAcc <= activeStop)
    {
       double pnlSnap = snap.floatingAcc;
@@ -660,16 +574,16 @@ void ManageIgBurstBasket(const BasketSnapshot &snap)
       {
          if(wasLoss) g_slToday++;
          g_lastCloseBar = g_barCounter;
-         g_lastActionMsg = StringFormat("ปิดชุด %d ไม้ (%s %+.2f %s)", snap.count, (wasLoss ? "SL" : "Trail"), pnlSnap, g_accCurrency);
-         PrintFormat("[%s] IG BURST EXIT (%s) | orders=%d pnl=%+.2f %s", AQ_DOBBY_VERSION, (wasLoss ? "SL" : "TRAIL"), snap.count, pnlSnap, g_accCurrency);
-         NotifyMobile(StringFormat("GoldBurst %s: %+.2f %s (%d orders)", (wasLoss ? "SL" : "Trail"), pnlSnap, g_accCurrency, snap.count));
+         g_lastActionMsg = StringFormat("ปิดชุด %d ไม้ (%s %.2f %s)", snap.count, (wasLoss ? "SL" : "Trail"), pnlSnap, g_accCurrency);
+         PrintFormat("[%s] IG BURST EXIT (%s) | orders=%d pnl=%.2f %s", AQ_DOBBY_VERSION, (wasLoss ? "SL" : "TRAIL"), snap.count, pnlSnap, g_accCurrency);
+         NotifyMobile(StringFormat("GoldBurst %s: %.2f %s (%d orders)", (wasLoss ? "SL" : "Trail"), pnlSnap, g_accCurrency, snap.count));
          ResetBasketMemory();
       }
       return;
    }
 
-   // 2. Optional Basket TP Exit (skipped when g_burstTpAcc == 0 -> Pure Chandelier Trail!)
-   if(g_burstTpAcc > 0.0 && snap.floatingAcc >= g_burstTpAcc)
+   // 2. Basket TP Exit
+   if(snap.floatingAcc >= g_burstTpAcc)
    {
       double pnlSnap = snap.floatingAcc;
       if(CloseEntireBasket("BURST_TP"))
@@ -683,7 +597,7 @@ void ManageIgBurstBasket(const BasketSnapshot &snap)
       return;
    }
 
-   // 3. Update Chandelier Trailing Floor
+   // 3. Update Trailing Floor
    if(snap.floatingAcc > g_basketPeakAcc)
       g_basketPeakAcc = snap.floatingAcc;
    if(g_burstTrStart > 0.0 && g_basketPeakAcc >= g_burstTrStart)
@@ -693,33 +607,16 @@ void ManageIgBurstBasket(const BasketSnapshot &snap)
 void TryEnterIgBurst()
 {
    if((g_barCounter - g_lastCloseBar) < InpBurstCooldownBars) return;
-   if(!IsHourInSession(GetCurrentHour(), InpBurstSessionStart, InpBurstSessionEnd)) return;
 
-   double ef = 0.0, es = 0.0, atr1 = 0.0;
-   double c1 = iClose(_Symbol, PERIOD_CURRENT, 1);
-   if(!CopyBufVal(g_hBurstF, 1, ef) || !CopyBufVal(g_hBurstS, 1, es) || !CopyBufVal(g_hAtr, 1, atr1))
+   int hr = GetCurrentHour();
+   if(hr < InpBurstSessionStart || hr > InpBurstSessionEnd) return;
+
+   double ef = 0.0, es = 0.0, et = 0.0, atr1 = 0.0;
+   if(!CopyBufVal(g_hBurstF, 1, ef) || !CopyBufVal(g_hBurstS, 1, es) || !CopyBufVal(g_hBurstT, 1, et) || !CopyBufVal(g_hAtr, 1, atr1))
       return;
-   if(!IsAtrAllowed(atr1, c1)) return;
+   if(atr1 <= 0.0) return;
 
-   bool up = (ef > es);
-   bool dn = (ef < es);
-
-   if(InpBurstTrendEma > 0 && g_hBurstT != INVALID_HANDLE)
-   {
-      double et = 0.0;
-      if(!CopyBufVal(g_hBurstT, 1, et)) return;
-      up = up && (es > et);
-      dn = dn && (es < et);
-   }
-
-   if(InpBurstMacroEma > 0 && g_hBurstMacro != INVALID_HANDLE)
-   {
-      double em = 0.0;
-      if(!CopyBufVal(g_hBurstMacro, 1, em)) return;
-      up = up && (c1 > em);
-      dn = dn && (c1 < em);
-   }
-
+   double c1 = iClose(_Symbol, PERIOD_CURRENT, 1);
    double hiPrev = -1e12, loPrev = 1e12;
    for(int k = 2; k <= InpBurstLookback + 1; k++)
    {
@@ -730,13 +627,13 @@ void TryEnterIgBurst()
    }
 
    int sig = 0;
-   if(up && c1 > hiPrev)      sig = 1;
-   else if(dn && c1 < loPrev) sig = -1;
+   if(c1 > hiPrev && ef > es && es > et)      sig = 1;
+   else if(c1 < loPrev && ef < es && es < et) sig = -1;
 
    if(sig == 0) return;
 
-   int countTarget  = MathMax(1, MathMin(10, InpBurstOrderCount));
-   int opened       = 0;
+   int countTarget = MathMax(1, MathMin(10, InpBurstOrderCount));
+   int opened = 0;
    double totalLots = 0.0;
    for(int n = 0; n < countTarget; n++)
    {
@@ -754,15 +651,14 @@ void TryEnterIgBurst()
       g_basketDir      = sig;
       g_basketPeakAcc  = 0.0;
       g_basketTrailAcc = -1e9;
-      g_burstTpAcc     = (InpBurstTpAtrMult > 0.0 && InpBurstTpAtrMult < 50.0) ? MathMax(5.0, atr1 * InpBurstTpAtrMult * unitVal) : 0.0;
-      g_burstSlAcc     = MathMax(7.0, atr1 * InpBurstSlAtrMult * unitVal);
+      g_burstTpAcc     = MathMax(5.0, atr1 * InpBurstTpAtrMult * unitVal);
+      g_burstSlAcc     = MathMax(8.0, atr1 * InpBurstSlAtrMult * unitVal);
       g_burstTrStart   = atr1 * InpBurstTrailStart * unitVal;
       g_burstTrDist    = atr1 * InpBurstTrailDist * unitVal;
       g_basketsToday++;
-      string tpTxt = (g_burstTpAcc > 0.0) ? StringFormat("+%.1f", g_burstTpAcc) : "TRAIL";
-      g_lastActionMsg  = StringFormat("ยิงชุด %d ไม้ %s (%.2f lot | TP %s / SL -%.1f)", opened, (sig > 0 ? "BUY" : "SELL"), totalLots, tpTxt, g_burstSlAcc);
-      PrintFormat("[%s] IG BURST %s | opened=%d/%d lots=%.2f tp=%s sl=%.2f trStart=%.2f", AQ_DOBBY_VERSION, (sig > 0 ? "BUY" : "SELL"), opened, countTarget, totalLots, tpTxt, g_burstSlAcc, g_burstTrStart);
-      NotifyMobile(StringFormat("GoldBurst %s %dx%.2f | TP %s SL -%.1f", (sig > 0 ? "BUY" : "SELL"), opened, NormalizeLots(InpBurstLotPerOrder), tpTxt, g_burstSlAcc));
+      g_lastActionMsg  = StringFormat("ยิงชุด %d ไม้ %s (รวม %.2f lot | TP +%.1f / SL -%.1f)", opened, (sig > 0 ? "BUY" : "SELL"), totalLots, g_burstTpAcc, g_burstSlAcc);
+      PrintFormat("[%s] IG BURST %s | opened=%d/%d lots=%.2f tp=%.2f sl=%.2f", AQ_DOBBY_VERSION, (sig > 0 ? "BUY" : "SELL"), opened, countTarget, totalLots, g_burstTpAcc, g_burstSlAcc);
+      NotifyMobile(StringFormat("GoldBurst %s %dx%.2f | TP +%.1f SL -%.1f", (sig > 0 ? "BUY" : "SELL"), opened, NormalizeLots(InpBurstLotPerOrder), g_burstTpAcc, g_burstSlAcc));
    }
 }
 
@@ -798,7 +694,7 @@ void UpdateHud(const BasketSnapshot &snap)
       ObjectSetInteger(0, bgName, OBJPROP_CORNER, CORNER_LEFT_UPPER);
       ObjectSetInteger(0, bgName, OBJPROP_XDISTANCE, 12);
       ObjectSetInteger(0, bgName, OBJPROP_YDISTANCE, 24);
-      ObjectSetInteger(0, bgName, OBJPROP_XSIZE, 445);
+      ObjectSetInteger(0, bgName, OBJPROP_XSIZE, 430);
       ObjectSetInteger(0, bgName, OBJPROP_YSIZE, 198);
       ObjectSetInteger(0, bgName, OBJPROP_BGCOLOR, C'18,22,28');
       ObjectSetInteger(0, bgName, OBJPROP_BORDER_TYPE, BORDER_FLAT);
@@ -808,8 +704,8 @@ void UpdateHud(const BasketSnapshot &snap)
    }
 
    string modeTxt = (InpBotMode == MODE_RELICK_RSI_GRID)
-                    ? StringFormat("MODE 1: Relick RSI(%d) Grid %s", InpRsiPeriod, (InpUseAtrAdaptive ? "[ATR-Adaptive]" : "[Fixed]"))
-                    : StringFormat("MODE 2: IG-Reel Burst (%dx%.2f) %s", InpBurstOrderCount, InpBurstLotPerOrder, ((InpBurstTpAtrMult <= 0.0 || InpBurstTpAtrMult >= 50.0) ? "[Chandelier Trail]" : "[ATR TP]"));
+                    ? "MODE 1: Relick RSI(14) Martingale Grid"
+                    : StringFormat("MODE 2: IG-Reel Multi-Order Burst (%dx%.2f)", InpBurstOrderCount, InpBurstLotPerOrder);
 
    string accBadge = g_isTester ? "STRATEGY TESTER"
                      : (g_liveBlocked ? "LOCKED: บัญชีจริง (สลับเป็น DEMO!)"
@@ -822,7 +718,7 @@ void UpdateHud(const BasketSnapshot &snap)
    CopyBufVal(g_hAtr, 1, atr1);
    long spreadPts = SymbolInfoInteger(_Symbol, SYMBOL_SPREAD);
 
-   string mktLine = StringFormat("Symbol: %s | Spread: %d/%d pts | RSI: %.1f | ATR(14): $%.2f",
+   string mktLine = StringFormat("Symbol: %s | Spread: %d/%d pts | RSI(14): %.1f | ATR(14): $%.2f",
                                  _Symbol, (int)spreadPts, InpMaxSpreadPoints, rsi1, atr1);
 
    string bsktLine;
@@ -834,20 +730,13 @@ void UpdateHud(const BasketSnapshot &snap)
    else
    {
       string sideTxt = (snap.direction > 0) ? "BUY" : "SELL";
-      if(InpBotMode == MODE_RELICK_RSI_GRID)
-      {
-         double targetTp = (snap.count == 1) ? g_actL1TpAcc : g_actRecTpAcc;
-         bsktLine = StringFormat("ถืออยู่: %s %d ไม้ (%.2f lot) | PnL: %+.2f %s [TP +%.1f / SL -%.1f]",
-                                 sideTxt, snap.count, snap.totalLots, snap.floatingAcc, g_accCurrency, targetTp, g_actHardSlAcc);
-      }
-      else
-      {
-         string tpStr = (g_burstTpAcc > 0.0) ? StringFormat("+%.1f", g_burstTpAcc) : "TRAIL";
-         string slStr = (g_basketTrailAcc > -1e8) ? StringFormat("Trl %+.1f", g_basketTrailAcc) : StringFormat("SL -%.1f", g_burstSlAcc);
-         bsktLine = StringFormat("ถืออยู่: %s %d ไม้ (%.2f lot) | PnL: %+.2f %s [TP %s / %s]",
-                                 sideTxt, snap.count, snap.totalLots, snap.floatingAcc, g_accCurrency, tpStr, slStr);
-      }
-      bsktClr = (snap.floatingAcc >= 0.0) ? C'115,235,165' : C'255,145,120';
+      double targetTp = (InpBotMode == MODE_RELICK_RSI_GRID)
+                        ? ((snap.count == 1) ? InpL1TakeProfitAcc : InpRecoveryTpAcc)
+                        : g_burstTpAcc;
+      double targetSl = (InpBotMode == MODE_RELICK_RSI_GRID) ? InpHardBasketSlAcc : g_burstSlAcc;
+      bsktLine = StringFormat("ถืออยู่: %s %d ไม้ (%.2f lot) | PnL: %+.2f %s [TP +%.1f / SL -%.1f]",
+                              sideTxt, snap.count, snap.totalLots, snap.floatingAcc, g_accCurrency, targetTp, targetSl);
+      bsktClr  = (snap.floatingAcc >= 0.0) ? C'115,235,165' : C'255,145,120';
    }
 
    string filterTxt = "พร้อมเทรด";
@@ -862,7 +751,7 @@ void UpdateHud(const BasketSnapshot &snap)
                                   g_basketsToday, g_slToday, InpMaxSlPerDay, AccountInfoDouble(ACCOUNT_BALANCE), g_accCurrency);
 
    int x = 24;
-   SetHudLabel("AQ_DOBBY_L1", x, 34,  "AuraQuant Gold Dobby Scalper  v1.10", C'235,242,250', 10, true);
+   SetHudLabel("AQ_DOBBY_L1", x, 34,  "AuraQuant Gold Dobby Scalper  v1.0", C'235,242,250', 10, true);
    SetHudLabel("AQ_DOBBY_L2", x, 56,  modeTxt, C'145,200,255', 9, false);
    SetHudLabel("AQ_DOBBY_L3", x, 78,  "สถานะบัญชี: " + accBadge, badgeClr, 9, true);
    SetHudLabel("AQ_DOBBY_L4", x, 100, mktLine, C'205,215,228', 9, false);
@@ -888,6 +777,7 @@ int OnInit()
    g_isVisual    = (bool)MQLInfoInteger(MQL_VISUAL_MODE);
    g_accCurrency = AccountInfoString(ACCOUNT_CURRENCY);
 
+   // Demo-First Live Account Guard
    long tradeMode = AccountInfoInteger(ACCOUNT_TRADE_MODE);
    if(!g_isTester && tradeMode == ACCOUNT_TRADE_MODE_REAL && !InpAllowLiveAccount)
    {
@@ -897,6 +787,7 @@ int OnInit()
                   AQ_DOBBY_VERSION, AccountInfoInteger(ACCOUNT_LOGIN));
    }
 
+   // Duplicate Instance Guard (prevents Relick's Sep 9 double-EA incident)
    if(!g_liveBlocked && !AcquireInstanceLock())
    {
       g_dupBlocked = true;
@@ -908,17 +799,12 @@ int OnInit()
    g_hAtr = iATR(_Symbol, PERIOD_CURRENT, 14);
    if(InpTrendEmaPeriod > 0)
       g_hEmaTrend = iMA(_Symbol, PERIOD_CURRENT, InpTrendEmaPeriod, 0, MODE_EMA, PRICE_CLOSE);
-   if(InpMacroEmaPeriod > 0)
-      g_hEmaMacro = iMA(_Symbol, PERIOD_CURRENT, InpMacroEmaPeriod, 0, MODE_EMA, PRICE_CLOSE);
 
    g_hBurstF = iMA(_Symbol, PERIOD_CURRENT, InpBurstFastEma, 0, MODE_EMA, PRICE_CLOSE);
    g_hBurstS = iMA(_Symbol, PERIOD_CURRENT, InpBurstSlowEma, 0, MODE_EMA, PRICE_CLOSE);
-   if(InpBurstTrendEma > 0)
-      g_hBurstT = iMA(_Symbol, PERIOD_CURRENT, InpBurstTrendEma, 0, MODE_EMA, PRICE_CLOSE);
-   if(InpBurstMacroEma > 0)
-      g_hBurstMacro = iMA(_Symbol, PERIOD_CURRENT, InpBurstMacroEma, 0, MODE_EMA, PRICE_CLOSE);
+   g_hBurstT = iMA(_Symbol, PERIOD_CURRENT, InpBurstTrendEma, 0, MODE_EMA, PRICE_CLOSE);
 
-   if(g_hRsi == INVALID_HANDLE || g_hAtr == INVALID_HANDLE || g_hBurstF == INVALID_HANDLE || g_hBurstS == INVALID_HANDLE)
+   if(g_hRsi == INVALID_HANDLE || g_hAtr == INVALID_HANDLE || g_hBurstF == INVALID_HANDLE || g_hBurstS == INVALID_HANDLE || g_hBurstT == INVALID_HANDLE)
    {
       PrintFormat("[%s] Failed to initialize indicator handles!", AQ_DOBBY_VERSION);
       return INIT_FAILED;
@@ -940,14 +826,12 @@ void OnDeinit(const int reason)
    if(!g_isTester) EventKillTimer();
    ReleaseInstanceLock();
    ClearHud();
-   if(g_hRsi != INVALID_HANDLE)        IndicatorRelease(g_hRsi);
-   if(g_hAtr != INVALID_HANDLE)        IndicatorRelease(g_hAtr);
-   if(g_hEmaTrend != INVALID_HANDLE)   IndicatorRelease(g_hEmaTrend);
-   if(g_hEmaMacro != INVALID_HANDLE)   IndicatorRelease(g_hEmaMacro);
-   if(g_hBurstF != INVALID_HANDLE)     IndicatorRelease(g_hBurstF);
-   if(g_hBurstS != INVALID_HANDLE)     IndicatorRelease(g_hBurstS);
-   if(g_hBurstT != INVALID_HANDLE)     IndicatorRelease(g_hBurstT);
-   if(g_hBurstMacro != INVALID_HANDLE) IndicatorRelease(g_hBurstMacro);
+   if(g_hRsi != INVALID_HANDLE)      IndicatorRelease(g_hRsi);
+   if(g_hAtr != INVALID_HANDLE)      IndicatorRelease(g_hAtr);
+   if(g_hEmaTrend != INVALID_HANDLE) IndicatorRelease(g_hEmaTrend);
+   if(g_hBurstF != INVALID_HANDLE)   IndicatorRelease(g_hBurstF);
+   if(g_hBurstS != INVALID_HANDLE)   IndicatorRelease(g_hBurstS);
+   if(g_hBurstT != INVALID_HANDLE)   IndicatorRelease(g_hBurstT);
 }
 
 void OnTimer()
@@ -963,6 +847,7 @@ void OnTick()
 {
    RefreshInstanceLock();
 
+   // Daily reset
    long today = GetCurrentDayId();
    if(today != g_curDayId)
    {
@@ -983,12 +868,14 @@ void OnTick()
    BasketSnapshot snap;
    InspectBasket(snap);
 
+   // Block all trading if Live-Locked or Duplicate-Locked
    if(g_liveBlocked || g_dupBlocked)
    {
       UpdateHud(snap);
       return;
    }
 
+   // Always manage existing open basket (even during pause/news/Monday!)
    if(snap.count > 0)
    {
       if(InpBotMode == MODE_RELICK_RSI_GRID)
@@ -1002,9 +889,11 @@ void OnTick()
    }
    else if(g_basketDir != 0)
    {
+      // Basket closed externally
       ResetBasketMemory();
    }
 
+   // Flat -> Evaluate new entry strictly on new closed bar (ZERO REPAINT)
    if(isNewBar)
    {
       bool canEnter = true;
