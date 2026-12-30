@@ -502,6 +502,7 @@ def run_orb_ustec_m5(
     mode: str,  # "O1" (Fixed RR 2.0) or "O2" (Uncapped Trail 2.5 * M15_ATR14)
     delay_ms: int,
     use_trend_filter: bool = False,
+    min_body_ratio: float = 0.0,
     trail_start_r: float = 1.0,
 ) -> tuple[list[SimTrade], dict[str, Any]]:
     times = arr["time"]
@@ -572,6 +573,7 @@ def run_orb_ustec_m5(
         "days_or_filtered_narrow": 0,
         "days_or_filtered_wide": 0,
         "trend_filter_reject": 0,
+        "body_ratio_reject": 0,
         "spread_reject": 0,
         "invalid_stops_delay": 0,
         "risk_overshoot_reject": 0,
@@ -764,6 +766,12 @@ def run_orb_ustec_m5(
             if direction < 0 and not (hc1 < he50 and hsl3 < 0.0):
                 counters["trend_filter_reject"] += 1
                 continue
+
+        # Optional Breakout Candle BodyRatio filter on closed bar1
+        br1 = float(body_ratios[b1])
+        if min_body_ratio > 0.0 and br1 < min_body_ratio:
+            counters["body_ratio_reject"] += 1
+            continue
 
         # Quote at bar0 open
         rec0 = store.mmaps[fi0][idx0]
