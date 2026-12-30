@@ -1,7 +1,7 @@
-; AuraQuant Core S2c2 PRODUCTION - Live Cent Preset (Risk 3.00%, 0.01 lot, Hard-Reject 1.25x)
-; Cap = 3.75% actual risk (~40.8 USC SL max on 1,088 USC equity)
-InpRiskPercent=3.00
-InpMaxLotSize=0.01
+; AuraQuant Core S2c2 PRODUCTION - Live Cent Preset (Risk 5.00%, MaxLot 0.02, Hard-Reject 1.25x)
+; Target Risk ~54 USC (~19 THB) on 1,088 USC | Hard-Reject Cap = 6.25% (~68 USC SL max)
+InpRiskPercent=5.00
+InpMaxLotSize=0.02
 InpMaxRiskOvershootMult=1.25
 InpUseChandelierTrail=true
 InpMagicNumber=202628
