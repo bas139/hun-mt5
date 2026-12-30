@@ -1,0 +1,26 @@
+; AuraQuant Core S2c2 PRODUCTION - Live Cent Preset (Risk 3.00%, 0.01 lot, Hard-Reject 1.25x)
+; Cap = 3.75% actual risk (~40.8 USC SL max on 1,088 USC equity)
+InpRiskPercent=3.00
+InpMaxLotSize=0.01
+InpMaxRiskOvershootMult=1.25
+InpUseChandelierTrail=true
+InpMagicNumber=202628
+InpAsianEndHourExcl=7
+InpMinAsianBars=16
+InpEntryStartHour=7
+InpEntryEndHour=15
+InpMinBoxH1Atr=0.60
+InpMaxBoxH1Atr=2.50
+InpMinSlAtr=1.50
+InpMaxSlAtr=2.50
+InpTrailStartR=1.00
+InpTrailAtrMult=2.50
+InpEodFlatHour=20
+InpEodFlatMinute=45
+InpMaxHoldBars=64
+InpAllowLiveAccount=true
+InpEnableHeartbeat=true
+InpPushNotifyMobile=true
+InpPushOnTrailMove=true
+InpShowHud=true
+InpLogParityEvents=true

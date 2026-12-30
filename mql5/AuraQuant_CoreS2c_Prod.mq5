@@ -15,7 +15,7 @@
 
 //--- Inputs: Risk & Mode (Core S2c2 rules LOCKED 100% identical to validated Test EA)
 input group "=== Core S2c2 Risk & Mode ==="
-input double InpRiskPercent          = 2.50;   // Risk per trade (% Equity)
+input double InpRiskPercent          = 3.00;   // Risk per trade (% Equity)
 input double InpMaxLotSize           = 0.01;   // Max Lot cap (0.01 for 1,031 USC Cent | 10.00 for 10k test)
 input double InpMaxRiskOvershootMult = 1.25;   // Hard-reject if MinLot pushes actual risk > N x target (0=off)
 input bool   InpUseChandelierTrail   = true;   // true = S2c2 (Trail 2.5 ATR + EOD) | false = S2c1 (EOD Only)
