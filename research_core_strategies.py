@@ -21,11 +21,12 @@ from src.backtest.core_strategies import (
 )
 from src.backtest.quant_validation import run_monte_carlo_stress_test
 from src.data.market_feed import MarketDataFeed
-from src.ml.mt5_ea_trainer import _fetch_mt5_or_feed
+from src.ml.mt5_ea_trainer import _fetch_mt5_or_feed, _get_live_mt5_spread, get_symbol_spec
 
 ROOT = Path(__file__).resolve().parent
 REPORT_PATH = ROOT / "reports" / "core_strategy_train_research.md"
-TRAIN_END_EXCLUSIVE_TS = int(datetime(2025, 12, 1, 0, 0, tzinfo=timezone.utc).timestamp())
+# Strictly <= 2025-11-29 23:59:59 UTC (keeps 2025-11-30 embargo + >= 2025-12-01 OOS 100% untouched!)
+TRAIN_END_EXCLUSIVE_TS = int(datetime(2025, 11, 30, 0, 0, tzinfo=timezone.utc).timestamp())
 
 
 def _truncate_train_only(df):
@@ -60,13 +61,22 @@ def main() -> None:
     h1_tr = _truncate_train_only(raw_h1)
     h4_tr = _truncate_train_only(raw_h4)
 
+    spec = get_symbol_spec("XAUUSDc")
+    live_spread = _get_live_mt5_spread("XAUUSDc", spec.typical_spread_points * spec.point)
+    normal_cost = round(live_spread + 0.20, 4)  # live Exness spread + 0.20 USD round-trip slippage
+    harsh_cost = round(live_spread + 0.40, 4)   # live Exness spread + 0.40 USD harsh slippage
+
     t0 = int(m15_tr["time"].iloc[0])
     t1 = int(m15_tr["time"].iloc[-1])
     d0 = datetime.fromtimestamp(t0, tz=timezone.utc).strftime("%Y-%m-%d")
     d1 = datetime.fromtimestamp(t1, tz=timezone.utc).strftime("%Y-%m-%d")
-    months = (t1 - t0) / (86400.0 * 30.4)
-    print(f"STRICT TRAIN-ONLY DATA: XAUUSDc M15 | {len(m15_tr):,} bars ({d0} .. {d1} = {months:.1f} mo) | src={src}")
-    assert t1 < TRAIN_END_EXCLUSIVE_TS, "OOS leak guard tripped!"
+    years = max((t1 - t0) / (86400.0 * 365.25), 1e-6)
+    months = years * 12.0
+    print(
+        f"STRICT TRAIN-ONLY DATA (<= 2025-11-29): XAUUSDc M15 | {len(m15_tr):,} bars "
+        f"({d0} .. {d1} = {months:.1f} mo / {years:.2f} yr) | src={src} | spread={live_spread:.2f} | cost={normal_cost:.2f}/{harsh_cost:.2f}"
+    )
+    assert t1 < TRAIN_END_EXCLUSIVE_TS, "Embargo/OOS leak guard tripped!"
 
     arr = prepare_m15_market_arrays(m15_tr, h1_tr, h4_tr)
 
@@ -74,61 +84,76 @@ def main() -> None:
     candidates: list[tuple[str, list[CoreTrade], list[CoreTrade]]] = [
         (
             "S1a: Donchian-20 Breakout + Chandelier Trail (2.5 ATR)",
-            run_s1_donchian_trail(arr, total_cost_px=0.40, fixed_tp_r=None, name="S1a_DonchianTrail"),
-            run_s1_donchian_trail(arr, total_cost_px=0.60, fixed_tp_r=None, name="S1a_DonchianTrail_Harsh"),
+            run_s1_donchian_trail(arr, total_cost_px=normal_cost, fixed_tp_r=None, name="S1a_DonchianTrail"),
+            run_s1_donchian_trail(arr, total_cost_px=harsh_cost, fixed_tp_r=None, name="S1a_DonchianTrail_Harsh"),
         ),
         (
             "S1b: Donchian-20 Breakout + Fixed TP 2.0R",
-            run_s1_donchian_trail(arr, total_cost_px=0.40, fixed_tp_r=2.0, name="S1b_DonchianFixed2R"),
-            run_s1_donchian_trail(arr, total_cost_px=0.60, fixed_tp_r=2.0, name="S1b_DonchianFixed2R_Harsh"),
+            run_s1_donchian_trail(arr, total_cost_px=normal_cost, fixed_tp_r=2.0, name="S1b_DonchianFixed2R"),
+            run_s1_donchian_trail(arr, total_cost_px=harsh_cost, fixed_tp_r=2.0, name="S1b_DonchianFixed2R_Harsh"),
         ),
         (
             "S2a: Asian Box ORB (00-06 UTC) + Fixed 2.0R + EOD Flat",
-            run_s2_session_orb(arr, total_cost_px=0.40, tp_r=2.0, be_trigger_r=None, name="S2a_SessionORB"),
-            run_s2_session_orb(arr, total_cost_px=0.60, tp_r=2.0, be_trigger_r=None, name="S2a_SessionORB_Harsh"),
+            run_s2_session_orb(arr, total_cost_px=normal_cost, tp_r=2.0, be_trigger_r=None, name="S2a_SessionORB"),
+            run_s2_session_orb(arr, total_cost_px=harsh_cost, tp_r=2.0, be_trigger_r=None, name="S2a_SessionORB_Harsh"),
         ),
         (
             "S2b: Asian Box ORB + Simple BE (1.0R) + 2.0R + EOD Flat",
-            run_s2_session_orb(arr, total_cost_px=0.40, tp_r=2.0, be_trigger_r=1.0, name="S2b_SessionORB_BE"),
-            run_s2_session_orb(arr, total_cost_px=0.60, tp_r=2.0, be_trigger_r=1.0, name="S2b_SessionORB_BE_Harsh"),
+            run_s2_session_orb(arr, total_cost_px=normal_cost, tp_r=2.0, be_trigger_r=1.0, name="S2b_SessionORB_BE"),
+            run_s2_session_orb(arr, total_cost_px=harsh_cost, tp_r=2.0, be_trigger_r=1.0, name="S2b_SessionORB_BE_Harsh"),
         ),
         (
             "S3a: H1+H4 Trend EMA Pullback + Fixed 2.0R",
-            run_s3_trend_pullback(arr, total_cost_px=0.40, tp_r=2.0, be_trigger_r=None, name="S3a_TrendPullback"),
-            run_s3_trend_pullback(arr, total_cost_px=0.60, tp_r=2.0, be_trigger_r=None, name="S3a_TrendPullback_Harsh"),
+            run_s3_trend_pullback(arr, total_cost_px=normal_cost, tp_r=2.0, be_trigger_r=None, name="S3a_TrendPullback"),
+            run_s3_trend_pullback(arr, total_cost_px=harsh_cost, tp_r=2.0, be_trigger_r=None, name="S3a_TrendPullback_Harsh"),
         ),
         (
             "S3b: H1+H4 Trend EMA Pullback + Simple BE (1.0R) + 2.0R",
-            run_s3_trend_pullback(arr, total_cost_px=0.40, tp_r=2.0, be_trigger_r=1.0, name="S3b_TrendPullback_BE"),
-            run_s3_trend_pullback(arr, total_cost_px=0.60, tp_r=2.0, be_trigger_r=1.0, name="S3b_TrendPullback_BE_Harsh"),
+            run_s3_trend_pullback(arr, total_cost_px=normal_cost, tp_r=2.0, be_trigger_r=1.0, name="S3b_TrendPullback_BE"),
+            run_s3_trend_pullback(arr, total_cost_px=harsh_cost, tp_r=2.0, be_trigger_r=1.0, name="S3b_TrendPullback_BE_Harsh"),
         ),
     ]
 
     lines: list[str] = [
-        f"# Core Strategy Research Report — Strictly TRAIN ONLY ({datetime.now().strftime('%Y-%m-%d %H:%M')})",
+        f"# Core Strategy Research Report — Strictly TRAIN ONLY <= 2025-11-29 ({datetime.now().strftime('%Y-%m-%d %H:%M')})",
         "",
-        f"- **Window:** `XAUUSDc M15` `{d0}` .. `{d1}` (`{len(m15_tr):,}` bars ≈ `{months:.1f}` months) — **ZERO OOS (`>= 2025-12-01`) TOUCHED**",
-        "- **Execution Model:** Next-bar Open (`opens[t+1]`), Strict 1 Active Trade, Conservative Intrabar (SL before TP), Spread+Slippage = `0.40 USD` (Normal) / `0.60 USD` (Harsh)",
-        "- **Design:** Pure Rule-Based (NO ML, NO Gemini, 100% MT5-parity indicators, textbook defaults — NO parameter grid-search)",
+        f"- **Window:** `XAUUSDc M15` `{d0}` .. `{d1}` (`{len(m15_tr):,}` bars = `{months:.1f}` mo / `{years:.2f}` yr) — **ZERO Embargo (`2025-11-30`) & ZERO OOS (`>= 2025-12-01`) TOUCHED**",
+        f"- **Execution Model:** Next-bar Open (`opens[t+1]`), Strict Non-Overlapping (1 Active Trade), Conservative Intrabar (SL before TP), Live Spread `{live_spread:.2f} USD` + Slippage `0.20` (`{normal_cost:.2f} USD` Normal) / `+0.40` (`{harsh_cost:.2f} USD` Harsh)",
+        "- **Selection Gates (Pure Rules, Pre-ML):** `PF >= 1.20` AND `Max DD <= 20R` AND `Trades/Yr >= 100` AND `Both BUY & SELL PF >= 1.00`",
         "",
-        "## 1. Head-to-Head Comparison (Normal Cost = `0.40 USD` | Harsh Cost = `0.60 USD`)",
-        "| Strategy | Trades | WR % | AvgWin | AvgLoss | Expectancy | **PF (0.40)** | **PF (0.60)** | Total R | **Max DD (R)** | BUY (n / PF) | SELL (n / PF) |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        f"## 1. Head-to-Head Comparison & 4-Gate Scorecard (Normal `{normal_cost:.2f}` | Harsh `{harsh_cost:.2f} USD`)",
+        "| Strategy | Trades | **Tr/Yr** | WR % | Expectancy | **PF (Norm)** | PF (Harsh) | Total R | **Max DD** | BUY (n/PF) | SELL (n/PF) | **4-Gate Verdict** |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
     ]
 
     for label, tr_norm, tr_harsh in candidates:
         sn = summarize_core_trades(label, tr_norm)
         sh = summarize_core_trades(label, tr_harsh)
+        tr_yr = sn.trades / years
+        g_pf = sn.profit_factor >= 1.20
+        g_dd = sn.max_dd_r <= 20.0
+        g_tr = tr_yr >= 100.0
+        g_dir = (sn.buy_pf >= 1.00) and (sn.sell_pf >= 1.00)
+        fails = []
+        if not g_pf:
+            fails.append("PF<1.20")
+        if not g_dd:
+            fails.append("DD>20R")
+        if not g_tr:
+            fails.append("Tr/Yr<100")
+        if not g_dir:
+            fails.append("1-SideOnly")
+        verdict = "PASS (4/4)" if not fails else ("FAIL: " + ", ".join(fails))
+
         row = (
-            f"| {label} | {sn.trades} | {sn.win_rate_pct:.1f}% | {sn.avg_win_r:+.2f}R | {sn.avg_loss_r:+.2f}R | "
-            f"**{sn.expectancy_r:+.4f}R** | **{sn.profit_factor:.3f}** | {sh.profit_factor:.3f} | "
-            f"{sn.total_r:+.2f}R | **{sn.max_dd_r:.2f}R** | {sn.buy_trades} / {sn.buy_pf:.2f} | {sn.sell_trades} / {sn.sell_pf:.2f} |"
+            f"| {label} | {sn.trades} | **{tr_yr:.0f}** | {sn.win_rate_pct:.1f}% | "
+            f"{sn.expectancy_r:+.4f}R | **{sn.profit_factor:.3f}** | {sh.profit_factor:.3f} | "
+            f"{sn.total_r:+.2f}R | **{sn.max_dd_r:.2f}R** | {sn.buy_trades}/{sn.buy_pf:.2f} | {sn.sell_trades}/{sn.sell_pf:.2f} | **{verdict}** |"
         )
         lines.append(row)
         print(
-            f"{label:55s} | n={sn.trades:4d} WR={sn.win_rate_pct:5.1f}% PF={sn.profit_factor:.3f} "
-            f"(harsh {sh.profit_factor:.3f}) Tot={sn.total_r:+6.2f}R DD={sn.max_dd_r:5.2f}R "
-            f"| B:{sn.buy_trades}/{sn.buy_pf:.2f} S:{sn.sell_trades}/{sn.sell_pf:.2f}"
+            f"{label:55s} | n={sn.trades:3d} ({tr_yr:5.0f}/yr) PF={sn.profit_factor:.3f} "
+            f"DD={sn.max_dd_r:5.2f}R | B:{sn.buy_trades}/{sn.buy_pf:.2f} S:{sn.sell_trades}/{sn.sell_pf:.2f} | {verdict}"
         )
 
     lines += [
