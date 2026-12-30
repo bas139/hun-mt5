@@ -155,12 +155,14 @@ def convert_zip_to_bin(zip_path: Path, out_bin: Path) -> tuple[int, int, int]:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Fetch & pack Exness XAUUSDc real ticks for MT5")
+    parser = argparse.ArgumentParser(description="Fetch & pack Exness real ticks for MT5 Custom Symbol import")
     parser.add_argument("--symbol", type=str, default="XAUUSDc")
+    parser.add_argument("--out-dir", type=Path, default=MT5_COMMON_TICKS_DIR)
     parser.add_argument("--workers", type=int, default=4)
     args = parser.parse_args()
 
     sym = args.symbol.strip()
+    out_dir: Path = args.out_dir
     print(f"Downloading {len(DEFAULT_MONTHS)} monthly Exness real-tick archives for {sym} (2025-11..2026-12)...")
     zip_map: dict[tuple[int, int], Path] = {}
     with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
@@ -169,15 +171,15 @@ def main() -> None:
             ym = futs[fut]
             zip_map[ym] = fut.result()
 
-    print(f"\nConverting {len(DEFAULT_MONTHS)} archives -> MT5 Common/Files/aq_ticks/ (24-byte binary)...")
-    MT5_COMMON_TICKS_DIR.mkdir(parents=True, exist_ok=True)
+    print(f"\nConverting {len(DEFAULT_MONTHS)} archives -> {out_dir} (24-byte binary)...")
+    out_dir.mkdir(parents=True, exist_ok=True)
     manifest_lines: list[str] = []
     total_ticks = 0
 
     for y, m in DEFAULT_MONTHS:
         zp = zip_map[(y, m)]
         bin_name = f"{sym}_{y}_{m:02d}.bin"
-        bin_path = MT5_COMMON_TICKS_DIR / bin_name
+        bin_path = out_dir / bin_name
         if bin_path.exists() and bin_path.stat().st_size > 0 and (bin_path.stat().st_size % 24 == 0):
             cnt = bin_path.stat().st_size // 24
             print(f"  [SKIP] {bin_name}: {cnt:,} ticks ({bin_path.stat().st_size / 1048576:.1f} MB)")
@@ -191,7 +193,7 @@ def main() -> None:
         total_ticks += cnt
         manifest_lines.append(bin_name)
 
-    manifest_path = MT5_COMMON_TICKS_DIR / "manifest.txt"
+    manifest_path = out_dir / "manifest.txt"
     manifest_path.write_text("\n".join(manifest_lines) + "\n", encoding="utf-8")
     print(f"\nDONE! Total packed real ticks = {total_ticks:,} across {len(manifest_lines)} months.")
     print(f"Manifest written -> {manifest_path}")
