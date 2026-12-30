@@ -10,12 +10,10 @@ and import 100% Real Ticks in seconds with zero manual CSV steps.
 from __future__ import annotations
 
 import argparse
-import csv
-import io
 import struct
 import urllib.request
 import zipfile
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -60,32 +58,28 @@ def download_month(symbol: str, year: int, month: int) -> Path:
     return out_path
 
 
-def _parse_ts_msc(ts_str: str) -> int:
-    # Fast parser for Exness ISO timestamps like "2025-11-03 00:00:01.215Z" or "2025-11-03T00:00:01.215000Z"
-    s = ts_str.strip()
-    if s.endswith("Z"):
+def _parse_ts_msc_fast(ts_bytes: bytes, day_cache: dict[bytes, int]) -> int:
+    s = ts_bytes.strip().strip(b'"')
+    if s.endswith(b"Z"):
         s = s[:-1]
-    if "T" in s:
-        s = s.replace("T", " ")
-    # Parse YYYY-MM-DD HH:MM:SS(.ffffff)
-    dot_pos = s.find(".")
-    if dot_pos != -1:
-        base = s[:dot_pos]
-        frac = s[dot_pos + 1 :]
-        ms = int((frac + "000")[:3])
+    day_key = s[:10]
+    day_ms = day_cache.get(day_key)
+    if day_ms is None:
+        dt = datetime(int(s[0:4]), int(s[5:7]), int(s[8:10]), tzinfo=timezone.utc)
+        day_ms = int(dt.timestamp()) * 1000
+        day_cache[day_key] = day_ms
+    sec = int(s[11:13]) * 3600 + int(s[14:16]) * 60 + int(s[17:19])
+    if len(s) > 20 and s[19] == 46:  # ord('.') == 46
+        frac = s[20:]
+        if len(frac) == 3:
+            ms = int(frac)
+        elif len(frac) > 3:
+            ms = int(frac[:3])
+        else:
+            ms = int((frac + b"000")[:3])
     else:
-        base = s
         ms = 0
-    dt = datetime(
-        int(base[0:4]),
-        int(base[5:7]),
-        int(base[8:10]),
-        int(base[11:13]),
-        int(base[14:16]),
-        int(base[17:19]),
-        tzinfo=timezone.utc,
-    )
-    return int(dt.timestamp()) * 1000 + ms
+    return day_ms + sec * 1000 + ms
 
 
 def convert_zip_to_bin(zip_path: Path, out_bin: Path) -> tuple[int, int, int]:
@@ -97,43 +91,41 @@ def convert_zip_to_bin(zip_path: Path, out_bin: Path) -> tuple[int, int, int]:
     last_msc = 0
     pack = RECORD_STRUCT.pack
     buf = bytearray()
-    flush_bytes = 24 * 200_000  # 4.8 MB write buffer
+    flush_bytes = 24 * 500_000  # 12 MB write buffer
+    day_cache: dict[bytes, int] = {}
 
     with zipfile.ZipFile(zip_path, "r") as zf:
         csv_names = [n for n in zf.namelist() if n.lower().endswith(".csv")]
         if not csv_names:
             raise ValueError(f"No CSV found in {zip_path}")
         with zf.open(csv_names[0], "r") as raw_f, tmp_bin.open("wb") as out_f:
-            text_f = io.TextIOWrapper(raw_f, encoding="utf-8", errors="ignore", newline="")
-            reader = csv.reader(text_f)
-            header = next(reader, None)
-            # Determine column indices dynamically (default Exness: Exness,Symbol,Timestamp,Bid,Ask)
+            header_line = raw_f.readline()
             ts_idx, bid_idx, ask_idx = 2, 3, 4
-            if header:
-                low = [c.strip().lower() for c in header]
-                for i, col in enumerate(low):
-                    if "time" in col or "date" in col:
+            if header_line:
+                cols = [c.strip().strip(b'"').lower() for c in header_line.split(b",")]
+                for i, col in enumerate(cols):
+                    if b"time" in col or b"date" in col:
                         ts_idx = i
-                    elif col == "bid":
+                    elif col == b"bid":
                         bid_idx = i
-                    elif col == "ask":
+                    elif col == b"ask":
                         ask_idx = i
-                # If first row was actually data (no header), process it too
-                if low and low[ts_idx][:4].isdigit():
-                    ms = _parse_ts_msc(header[ts_idx])
-                    b = float(header[bid_idx])
-                    a = float(header[ask_idx])
+                if len(cols) > ask_idx and cols[ts_idx][:4].isdigit():
+                    ms = _parse_ts_msc_fast(cols[ts_idx], day_cache)
+                    b = float(cols[bid_idx])
+                    a = float(cols[ask_idx])
                     buf.extend(pack(ms, b, a))
                     first_msc = last_msc = ms
                     count = 1
 
-            for row in reader:
-                if len(row) <= ask_idx:
+            for line in raw_f:
+                parts = line.split(b",")
+                if len(parts) <= ask_idx:
                     continue
                 try:
-                    ms = _parse_ts_msc(row[ts_idx])
-                    b = float(row[bid_idx])
-                    a = float(row[ask_idx])
+                    ms = _parse_ts_msc_fast(parts[ts_idx], day_cache)
+                    b = float(parts[bid_idx])
+                    a = float(parts[ask_idx])
                 except Exception:
                     continue
                 if count > 0 and ms <= last_msc:
@@ -154,13 +146,26 @@ def convert_zip_to_bin(zip_path: Path, out_bin: Path) -> tuple[int, int, int]:
     return count, first_msc, last_msc
 
 
+def _convert_task(args_tuple: tuple[int, int, str, str]) -> tuple[int, int, str, int, int, int, bool]:
+    y, m, zp_str, bin_str = args_tuple
+    zp = Path(zp_str)
+    bin_path = Path(bin_str)
+    if bin_path.exists() and bin_path.stat().st_size > 0 and (bin_path.stat().st_size % 24 == 0):
+        cnt = bin_path.stat().st_size // 24
+        return (y, m, bin_path.name, cnt, 0, 0, True)
+    cnt, f_ms, l_ms = convert_zip_to_bin(zp, bin_path)
+    return (y, m, bin_path.name, cnt, f_ms, l_ms, False)
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Fetch & pack Exness XAUUSDc real ticks for MT5")
+    parser = argparse.ArgumentParser(description="Fetch & pack Exness real ticks for MT5 Custom Symbol import")
     parser.add_argument("--symbol", type=str, default="XAUUSDc")
+    parser.add_argument("--out-dir", type=Path, default=MT5_COMMON_TICKS_DIR)
     parser.add_argument("--workers", type=int, default=4)
     args = parser.parse_args()
 
     sym = args.symbol.strip()
+    out_dir: Path = args.out_dir
     print(f"Downloading {len(DEFAULT_MONTHS)} monthly Exness real-tick archives for {sym} (2025-11..2026-12)...")
     zip_map: dict[tuple[int, int], Path] = {}
     with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
@@ -169,29 +174,33 @@ def main() -> None:
             ym = futs[fut]
             zip_map[ym] = fut.result()
 
-    print(f"\nConverting {len(DEFAULT_MONTHS)} archives -> MT5 Common/Files/aq_ticks/ (24-byte binary)...")
-    MT5_COMMON_TICKS_DIR.mkdir(parents=True, exist_ok=True)
+    print(f"\nConverting {len(DEFAULT_MONTHS)} archives -> {out_dir} (24-byte binary)...")
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    tasks = [
+        (y, m, str(zip_map[(y, m)]), str(out_dir / f"{sym}_{y}_{m:02d}.bin"))
+        for y, m in DEFAULT_MONTHS
+    ]
+    results_map: dict[tuple[int, int], tuple[str, int, int, int, bool]] = {}
+    with ProcessPoolExecutor(max_workers=max(1, min(args.workers, 8))) as ppool:
+        for y, m, bname, cnt, f_ms, l_ms, skipped in ppool.map(_convert_task, tasks):
+            results_map[(y, m)] = (bname, cnt, f_ms, l_ms, skipped)
+            bin_path = out_dir / bname
+            if skipped:
+                print(f"  [SKIP] {bname}: {cnt:,} ticks ({bin_path.stat().st_size / 1048576:.1f} MB)")
+            else:
+                f_dt = datetime.fromtimestamp(f_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
+                l_dt = datetime.fromtimestamp(l_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
+                print(f"  [PACK] {bname}: {cnt:,} ticks ({f_dt} .. {l_dt}) | {bin_path.stat().st_size / 1048576:.1f} MB")
+
     manifest_lines: list[str] = []
     total_ticks = 0
-
     for y, m in DEFAULT_MONTHS:
-        zp = zip_map[(y, m)]
-        bin_name = f"{sym}_{y}_{m:02d}.bin"
-        bin_path = MT5_COMMON_TICKS_DIR / bin_name
-        if bin_path.exists() and bin_path.stat().st_size > 0 and (bin_path.stat().st_size % 24 == 0):
-            cnt = bin_path.stat().st_size // 24
-            print(f"  [SKIP] {bin_name}: {cnt:,} ticks ({bin_path.stat().st_size / 1048576:.1f} MB)")
-            total_ticks += cnt
-            manifest_lines.append(bin_name)
-            continue
-        cnt, f_ms, l_ms = convert_zip_to_bin(zp, bin_path)
-        f_dt = datetime.fromtimestamp(f_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
-        l_dt = datetime.fromtimestamp(l_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
-        print(f"  [PACK] {bin_name}: {cnt:,} ticks ({f_dt} .. {l_dt}) | {bin_path.stat().st_size / 1048576:.1f} MB")
+        bname, cnt, _, _, _ = results_map[(y, m)]
         total_ticks += cnt
-        manifest_lines.append(bin_name)
+        manifest_lines.append(bname)
 
-    manifest_path = MT5_COMMON_TICKS_DIR / "manifest.txt"
+    manifest_path = out_dir / "manifest.txt"
     manifest_path.write_text("\n".join(manifest_lines) + "\n", encoding="utf-8")
     print(f"\nDONE! Total packed real ticks = {total_ticks:,} across {len(manifest_lines)} months.")
     print(f"Manifest written -> {manifest_path}")
