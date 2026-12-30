@@ -1,0 +1,30 @@
+; AuraQuant Scalp Test - Mode A (Pure Micro-Breakout) - 10,000 USC Parity Preset
+; Run on XAUUSDc_REAL M5 (100% Real Ticks, Deposit: 10000, 2025.12.01-2026.12.29, Delay 100ms & 250ms)
+; Separate Magic 202651 (Live S2c2 uses 202628)
+InpScalpMode=0
+InpMagicNumber=202651
+InpRiskPercent=0.50
+InpMaxLotSize=10.00
+InpMaxRiskOvershoot=1.25
+InpMaxSpreadUsd=0.50
+InpMaxSpreadSlRatio=0.10
+InpAtrPeriod=14
+InpSlAtrMult=1.50
+InpMinSlUsd=5.00
+InpMaxSlUsd=15.00
+InpMinTpUsd=5.00
+InpTimeStopBars=9
+InpCooldownBars=1
+InpSessionStartHour=7
+InpSessionEndHour=16
+InpFlatHour=16
+InpFlatMinute=55
+InpBreakoutLookback=12
+InpModeARrRatio=1.75
+InpBbPeriod=20
+InpBbDeviation=2.00
+InpModeBDynamicMid=true
+InpAllowLiveAccount=false
+InpWriteTradeCsv=true
+InpRunTag=ModeA_10k
+InpLogEvents=false
