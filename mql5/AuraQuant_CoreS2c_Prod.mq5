@@ -68,7 +68,6 @@ datetime g_lastSlFailTs          = 0;
 datetime g_nextCloseRetryTs      = 0;
 bool     g_marketClosedAlertSent = false;
 bool     g_slClosedAlertSent     = false;
-datetime g_lastHeartbeatTs       = 0;
 
 // Telemetry counters & HUD snapshot
 int      g_hardRejectCount       = 0;
@@ -344,7 +343,6 @@ void WriteHeartbeatFile()
       FileWriteString(fh, StringFormat("ts_utc=%I64d\n", (long)TimeGMT()));
       FileClose(fh);
       FileMove(tmp, FILE_COMMON, fn, FILE_COMMON | FILE_REWRITE);
-      g_lastHeartbeatTs = TimeCurrent();
    }
 }
 

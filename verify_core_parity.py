@@ -18,7 +18,6 @@ from src.backtest.core_strategies import (
     CoreTrade,
     prepare_m15_market_arrays,
     run_s2_session_orb,
-    run_s4_h1_pullback,
     summarize_core_trades,
 )
 from src.data.market_feed import MarketDataFeed
@@ -80,9 +79,8 @@ def main() -> None:
 
     # Use exact live spread (no extra synthetic slip) for entry/exit timestamp parity reference
     runs: dict[str, list[CoreTrade]] = {
-        "S4b": _filter_parity_window(run_s4_h1_pullback(arr, total_cost_px=live_spread, tp_r=None, trail_atr_mult=2.5, name="S4b")),
-        "S2c1": _filter_parity_window(run_s2_session_orb(arr, total_cost_px=live_spread, tp_r=None, trail_atr_mult=None, be_trigger_r=None, name="S2c1")),
         "S2c2": _filter_parity_window(run_s2_session_orb(arr, total_cost_px=live_spread, tp_r=None, trail_atr_mult=2.5, be_trigger_r=None, name="S2c2")),
+        "S2c1": _filter_parity_window(run_s2_session_orb(arr, total_cost_px=live_spread, tp_r=None, trail_atr_mult=None, be_trigger_r=None, name="S2c1")),
     }
 
     print("=== PYTHON TRAIN-TAIL PARITY REFERENCE (2025.09.01 - 2025.11.29 | ZERO OOS) ===")
