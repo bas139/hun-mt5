@@ -118,8 +118,6 @@ bool IsTradeSessionOpenNow()
 {
    if((ENUM_SYMBOL_TRADE_MODE)SymbolInfoInteger(_Symbol, SYMBOL_TRADE_MODE) == SYMBOL_TRADE_MODE_DISABLED)
       return false;
-   if(g_isTester)
-      return true;
    MqlDateTime nowDt;
    TimeToStruct(TimeCurrent(), nowDt);
    int nowSec = nowDt.hour * 3600 + nowDt.min * 60 + nowDt.sec;
@@ -488,7 +486,7 @@ bool TryClosePositionSafe(ulong tk, const string reason, datetime exitBarStamp)
       if(IsMarketClosedRetcode(rc))
       {
          g_pendingEodClose  = true;
-         g_nextCloseRetryTs = TimeCurrent() + 60;
+         g_nextCloseRetryTs = TimeCurrent() + 300; // Wait 5 min on unscheduled holiday close (zero spam)
          g_marketClosedEodCount++;
          if(!g_marketClosedAlertSent)
          {
