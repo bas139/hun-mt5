@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
+  <rect width="1200" height="630" fill="#0B0C0E" />
+  <rect x="48" y="48" width="1104" height="534" rx="14" fill="#111317" stroke="#2A303C" stroke-width="2" />
+  <rect x="48" y="48" width="6" height="534" rx="3" fill="#22C55E" />
+  <text x="92" y="128" fill="#38BDF8" font-family="Segoe UI, sans-serif" font-size="24" font-weight="700">AURAQUANT MT5 · MASTER QUANT TERMINAL</text>
+  <text x="92" y="196" fill="#F3F4F6" font-family="Segoe UI, sans-serif" font-size="48" font-weight="700">AI Chart Pattern &amp; LightGBM Auto-Trader</text>
+  <text x="92" y="252" fill="#9CA3AF" font-family="Segoe UI, sans-serif" font-size="24">5-Seed LightGBM · Quad-TF Alignment (M5/M15/H1/D1) · 5-Layer Risk Shield</text>
+  <path d="M100 470 L240 410 L360 440 L480 350 L620 390 L760 295 L900 330 L1080 215" fill="none" stroke="#22C55E" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" />
+  <circle cx="1080" cy="215" r="9" fill="#38BDF8" />
+  <rect x="92" y="500" width="210" height="44" rx="8" fill="#171A20" stroke="#2A303C" />
+  <text x="197" y="528" text-anchor="middle" fill="#22C55E" font-family="Consolas, monospace" font-size="20" font-weight="700">BUY · OOS PF 1.40+</text>
+  <rect x="322" y="500" width="210" height="44" rx="8" fill="#171A20" stroke="#2A303C" />
+  <text x="427" y="528" text-anchor="middle" fill="#38BDF8" font-family="Consolas, monospace" font-size="20" font-weight="700">550 TREES · 39 FEAT</text>
+</svg>

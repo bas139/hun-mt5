@@ -1,0 +1,440 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>AuraQuant MT5 — AI เทรดออโต้ด้วยรูปแบบกราฟและ Machine Learning</title>
+  <meta name="description" content="ระบบ AI วิเคราะห์รูปร่างกราฟอัตโนมัติ (Double Top/Bottom, H&amp;S, Triangle, Wedge, Flag) ผสาน LightGBM และส่งคำสั่งซื้อขายผ่าน MetaTrader 5 พร้อมระบบคุมความเสี่ยงครบวงจร" />
+  <meta property="og:title" content="AuraQuant MT5 — AI Chart Pattern Auto-Trading Terminal" />
+  <meta property="og:description" content="AI วิเคราะห์กราฟและเทรดอัตโนมัติบน MetaTrader 5 พร้อมโหมด Paper Demo และ Backtest" />
+  <meta property="og:type" content="website" />
+  <meta property="og:image" content="/og-preview.svg" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230B0C0E'/%3E%3Cpath d='M6 22L13 13L18 17L26 8' stroke='%2322C55E' stroke-width='2.5' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='26' cy='8' r='2.5' fill='%2338BDF8'/%3E%3C/svg%3E" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Thai:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/css/styles.css" />
+  <script defer src="/vendor/lightweight-charts.standalone.production.js"></script>
+  <script type="module" src="/js/app.js"></script>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Command Bar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">AQ</span>
+          <div class="brand-text">
+            <strong>AuraQuant MT5</strong>
+            <span class="brand-sub">AI Chart-Pattern &amp; LightGBM Terminal</span>
+          </div>
+        </div>
+        <div id="modeBadge" class="status-pill mode-demo">PAPER DEMO</div>
+        <div id="wsBadge" class="status-pill ws-offline">กำลังเชื่อมต่อ...</div>
+      </div>
+
+      <div class="topbar-metrics" id="accountStrip">
+        <div class="metric-cell">
+          <span class="metric-label">Balance</span>
+          <strong class="metric-value mono" id="mBalance">$10,000.00</strong>
+        </div>
+        <div class="metric-cell">
+          <span class="metric-label">Equity</span>
+          <strong class="metric-value mono" id="mEquity">$10,000.00</strong>
+        </div>
+        <div class="metric-cell">
+          <span class="metric-label">กำไร/ขาดทุนลอยตัว</span>
+          <strong class="metric-value mono" id="mFloating">$0.00</strong>
+        </div>
+        <div class="metric-cell">
+          <span class="metric-label">Daily PnL / DD</span>
+          <strong class="metric-value mono" id="mRisk">0.00% / 0.00%</strong>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <button id="btnScanNow" class="btn btn-secondary" type="button">สแกนกราฟ</button>
+        <button id="btnSettings" class="btn btn-secondary" type="button">ตั้งค่า &amp; MT5</button>
+        <button id="btnAutoTrade" class="btn btn-auto-off" type="button">AUTO TRADE: OFF</button>
+        <span class="topbar-divider" aria-hidden="true"></span>
+        <button id="btnKillSwitch" class="btn btn-danger" type="button">KILL SWITCH</button>
+      </div>
+    </header>
+
+    <!-- MT5 Algo Trading Warning Banner -->
+    <div id="algoWarningBanner" class="algo-warning-banner hidden" role="status">
+      เชื่อมต่อ MetaTrader 5 สำเร็จแล้ว — แต่ปุ่ม <strong>Algo Trading</strong> ในโปรแกรม MT5 ยังปิดอยู่ กรุณากดปุ่ม <strong>Algo Trading</strong> ด้านบน MT5 (หรือกด <kbd class="mono">Ctrl+E</kbd>) ให้เป็นสีเขียว เพื่อให้บอทส่งออเดอร์ได้
+    </div>
+
+    <!-- Watchlist & Timeframe Toolbar -->
+    <nav class="market-toolbar" aria-label="เลือกสินค้าและไทม์เฟรม">
+      <div class="symbol-strip">
+        <div id="symbolTabs" class="symbol-tabs"></div>
+        <form id="addSymbolForm" class="add-symbol-form">
+          <input id="inputNewSymbol" type="text" placeholder="+ เพิ่ม Symbol (เช่น EURJPY)" maxlength="14" autocomplete="off" />
+          <button type="submit" class="btn btn-ghost btn-sm">เพิ่ม</button>
+        </form>
+      </div>
+      <div class="timeframe-strip">
+        <span class="toolbar-label">Timeframe:</span>
+        <div id="timeframeTabs" class="tf-tabs"></div>
+      </div>
+    </nav>
+
+    <!-- Main Analytical Grid -->
+    <main class="workspace-grid">
+      <!-- Left: Chart Workspace -->
+      <section class="panel chart-panel">
+        <div class="panel-header chart-header">
+          <div class="chart-title-group">
+            <h1 id="chartTitle" class="chart-title mono">XAUUSD · M15</h1>
+            <span id="chartPrice" class="chart-price mono">--</span>
+            <span id="dataSourceBadge" class="tag tag-neutral mono">--</span>
+          </div>
+          <div class="chart-controls">
+            <div class="ctrl-group" id="zoomControls" role="group" aria-label="ปรับระยะซูมแท่งเทียน">
+              <button class="ctrl-btn" type="button" data-zoom="45">ใกล้</button>
+              <button class="ctrl-btn active" type="button" data-zoom="75">พอดี</button>
+              <button class="ctrl-btn" type="button" data-zoom="150">กว้าง</button>
+              <button class="ctrl-btn" type="button" data-zoom="all">ทั้งหมด</button>
+            </div>
+            <div class="ctrl-group" id="layerControls" role="group" aria-label="เปิดปิดเส้นบนกราฟ">
+              <button class="ctrl-btn" type="button" data-layer="clean" title="ซ่อนเส้นเสริม ดูแท่งเทียนล้วนๆ">โล่งๆ</button>
+              <button class="ctrl-btn active" type="button" data-layer="ema">EMA</button>
+              <button class="ctrl-btn" type="button" data-layer="sr">แนวรับ/ต้าน</button>
+              <button class="ctrl-btn active" type="button" data-layer="patterns">แพทเทิร์น</button>
+              <button class="ctrl-btn" type="button" data-layer="volume">Volume</button>
+            </div>
+          </div>
+        </div>
+        <div class="chart-stage">
+          <div id="ohlcHud" class="ohlc-hud mono"></div>
+          <div id="chartContainer" class="chart-canvas-host"></div>
+        </div>
+      </section>
+
+      <!-- Right: AI Pattern & ML Inspector -->
+      <aside class="panel inspector-panel">
+        <div class="panel-header">
+          <h2>AI วิเคราะห์รูปร่างกราฟ</h2>
+          <button id="btnTrainAI" class="btn btn-secondary btn-sm" type="button">เทรน AI ใหม่</button>
+        </div>
+
+        <div class="inspector-body">
+          <!-- Composite Signal Card -->
+          <div class="subcard signal-summary" id="signalCard">
+            <div class="signal-head">
+              <span class="subcard-label">สัญญาณล่าสุด (Closed Bar)</span>
+              <span id="signalActionBadge" class="action-badge action-hold">HOLD</span>
+            </div>
+            <p id="signalReason" class="signal-reason">กำลังวิเคราะห์โครงสร้างกราฟ...</p>
+            <div class="trade-levels mono">
+              <div><span>Entry</span><strong id="sigEntry">--</strong></div>
+              <div><span>SL</span><strong id="sigSL" class="txt-sell">--</strong></div>
+              <div><span>TP</span><strong id="sigTP" class="txt-buy">--</strong></div>
+              <div><span>R:R</span><strong id="sigRR">--</strong></div>
+            </div>
+            <div class="manual-exec-row">
+              <button id="btnManualBuy" class="btn btn-buy" type="button">BUY ทันที</button>
+              <button id="btnManualSell" class="btn btn-sell" type="button">SELL ทันที</button>
+            </div>
+            <p class="exec-hint">คำนวณ Lot อัตโนมัติตาม % Risk ที่ตั้งไว้</p>
+          </div>
+
+          <!-- ML Probability Bars -->
+          <div class="subcard">
+            <div class="signal-head">
+              <span class="subcard-label">ความน่าจะเป็น LightGBM AI</span>
+              <span id="mlModelTag" class="mono muted-xs">untrained</span>
+            </div>
+            <div class="prob-rows">
+              <div class="prob-row">
+                <span class="mono">BUY</span>
+                <div class="prob-track"><div id="probBuyBar" class="prob-fill prob-buy" style="width:0%"></div></div>
+                <span id="probBuyVal" class="mono">0%</span>
+              </div>
+              <div class="prob-row">
+                <span class="mono">HOLD</span>
+                <div class="prob-track"><div id="probHoldBar" class="prob-fill prob-hold" style="width:0%"></div></div>
+                <span id="probHoldVal" class="mono">0%</span>
+              </div>
+              <div class="prob-row">
+                <span class="mono">SELL</span>
+                <div class="prob-track"><div id="probSellBar" class="prob-fill prob-sell" style="width:0%"></div></div>
+                <span id="probSellVal" class="mono">0%</span>
+              </div>
+            </div>
+            <div id="topFeaturesList" class="feature-chips"></div>
+          </div>
+
+          <!-- Detected Patterns List -->
+          <div class="subcard">
+            <div class="signal-head">
+              <span class="subcard-label">รูปแบบกราฟและแท่งเทียนที่ตรวจพบ</span>
+              <span id="patternCountTag" class="mono muted-xs">0</span>
+            </div>
+            <div id="detectedPatternsList" class="patterns-list">
+              <div class="empty-note">ยังไม่พบรูปแบบกราฟเด่นในแท่งปิดล่าสุด</div>
+            </div>
+          </div>
+        </div>
+      </aside>
+    </main>
+
+    <!-- Bottom Operations Deck -->
+    <section class="panel bottom-deck">
+      <div class="deck-tabs" role="tablist">
+        <button class="deck-tab active" data-tab="positions" type="button">ออเดอร์ที่เปิดอยู่ (<span id="countPositions">0</span>)</button>
+        <button class="deck-tab" data-tab="signals" type="button">ประวัติสัญญาณ AI</button>
+        <button class="deck-tab" data-tab="trades" type="button">ประวัติปิดออเดอร์</button>
+        <button class="deck-tab" data-tab="backtest" type="button">ทดสอบย้อนหลัง (Backtest)</button>
+        <button class="deck-tab" data-tab="logs" type="button">บันทึกการทำงาน (Logs)</button>
+      </div>
+
+      <!-- Tab: Positions -->
+      <div class="deck-pane active" id="pane-positions">
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Ticket</th>
+                <th>Symbol</th>
+                <th>ฝั่ง</th>
+                <th>Lot</th>
+                <th>ราคาเปิด</th>
+                <th>ราคาปัจจุบัน</th>
+                <th>SL</th>
+                <th>TP</th>
+                <th>รูปแบบกราฟ</th>
+                <th>กำไร/ขาดทุน</th>
+                <th>จัดการ</th>
+              </tr>
+            </thead>
+            <tbody id="positionsTbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Tab: Signals -->
+      <div class="deck-pane" id="pane-signals">
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>เวลา</th>
+                <th>Symbol / TF</th>
+                <th>Action</th>
+                <th>คะแนนรวม</th>
+                <th>Entry / SL / TP</th>
+                <th>สถานะ</th>
+                <th>คำอธิบาย AI</th>
+              </tr>
+            </thead>
+            <tbody id="signalsTbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Tab: Trades -->
+      <div class="deck-pane" id="pane-trades">
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>เวลาปิด</th>
+                <th>Symbol</th>
+                <th>ฝั่ง</th>
+                <th>Lot</th>
+                <th>เปิด → ปิด</th>
+                <th>รูปแบบ</th>
+                <th>R-Multiple</th>
+                <th>กำไร/ขาดทุน</th>
+                <th>เหตุผลปิด</th>
+              </tr>
+            </thead>
+            <tbody id="tradesTbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Tab: Backtest -->
+      <div class="deck-pane" id="pane-backtest">
+        <div class="backtest-shell">
+          <form id="backtestForm" class="bt-controls">
+            <label>Symbol
+              <select id="btSymbol"></select>
+            </label>
+            <label>Timeframe
+              <select id="btTimeframe">
+                <option value="M15">M15</option>
+                <option value="H1">H1</option>
+                <option value="M30">M30</option>
+                <option value="H4">H4</option>
+                <option value="D1">D1</option>
+              </select>
+            </label>
+            <label>จำนวนแท่ง
+              <input id="btBars" type="number" min="300" max="2500" value="900" />
+            </label>
+            <label>ความเสี่ยง/ไม้ (%)
+              <input id="btRiskPct" type="number" step="0.1" min="0.1" max="5" value="1.0" />
+            </label>
+            <label>Pattern Conf ขั้นต่ำ
+              <input id="btPatConf" type="number" step="0.05" min="0.3" max="0.9" value="0.55" />
+            </label>
+            <label>ML Prob ขั้นต่ำ
+              <input id="btMlConf" type="number" step="0.05" min="0.3" max="0.9" value="0.50" />
+            </label>
+            <button id="btnRunBacktest" class="btn btn-primary" type="submit">รัน Out-of-Sample Backtest</button>
+          </form>
+
+          <div id="btMetricsGrid" class="bt-metrics-grid"></div>
+
+          <div class="bt-results-split">
+            <div class="subcard bt-equity-card">
+              <div class="signal-head">
+                <span class="subcard-label">Equity Curve (Out-of-Sample)</span>
+                <span id="btSourceTag" class="mono muted-xs">--</span>
+              </div>
+              <canvas id="btEquityCanvas" height="210"></canvas>
+            </div>
+            <div class="subcard bt-pattern-card">
+              <div class="signal-head">
+                <span class="subcard-label">สถิติแยกตามรูปแบบกราฟ</span>
+              </div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>รูปแบบกราฟ</th>
+                      <th>จำนวน</th>
+                      <th>Win Rate</th>
+                      <th>Avg R</th>
+                      <th>กำไรรวม</th>
+                    </tr>
+                  </thead>
+                  <tbody id="btPatternTbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab: Logs -->
+      <div class="deck-pane" id="pane-logs">
+        <div id="logsContainer" class="logs-list mono"></div>
+      </div>
+    </section>
+  </div>
+
+  <!-- Settings & MetaTrader 5 Modal -->
+  <div id="settingsModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="settingsModalTitle">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h2 id="settingsModalTitle">ตั้งค่าระบบเทรดและเชื่อมต่อ MetaTrader 5</h2>
+        <button id="btnCloseSettings" class="btn btn-ghost btn-sm" type="button">ปิด</button>
+      </div>
+
+      <form id="settingsForm" class="modal-body">
+        <div class="modal-grid">
+          <!-- Column 1: Execution & MT5 -->
+          <div class="subcard">
+            <h3>โหมดการเทรดและการเชื่อมต่อ MetaTrader 5</h3>
+            <label>โหมดการทำงาน (Execution Mode)
+              <select id="cfgExecutionMode">
+                <option value="paper">Paper Demo (จำลองพอร์ตในเครื่อง ปลอดภัย 100%)</option>
+                <option value="mt5">MetaTrader 5 (ส่งออเดอร์เข้า MT5 จริง)</option>
+              </select>
+            </label>
+            <label class="checkbox-row">
+              <input id="cfgAllowLive" type="checkbox" />
+              <span>อนุญาตให้เทรดบัญชีจริง (Live Account) — แนะนำให้ปิดไว้เพื่อใช้บัญชี Demo ก่อน</span>
+            </label>
+            <hr class="hairline" />
+            <label>ที่อยู่ไฟล์ terminal64.exe (เว้นว่างได้ถ้าเปิด MT5 อยู่แล้ว)
+              <input id="cfgMt5Path" type="text" placeholder="C:\Program Files\MetaTrader 5\terminal64.exe" />
+            </label>
+            <div class="two-col">
+              <label>MT5 Login (ตัวเลข)
+                <input id="cfgMt5Login" type="number" placeholder="เช่น 50123456" />
+              </label>
+              <label>MT5 Server
+                <input id="cfgMt5Server" type="text" placeholder="เช่น Exness-MT5Trial" />
+              </label>
+            </div>
+            <label>MT5 Password
+              <input id="cfgMt5Password" type="password" placeholder="รหัสผ่านบัญชี MT5" />
+            </label>
+            <div class="btn-row">
+              <button id="btnTestMt5" class="btn btn-secondary" type="button">ทดสอบเชื่อมต่อ MT5</button>
+              <button id="btnConnectMt5" class="btn btn-primary" type="button">เชื่อมต่อและสลับเป็น MT5</button>
+            </div>
+            <p id="mt5StatusMsg" class="hint-text"></p>
+            <div class="mt5-checklist">
+              <strong>เช็กลิสต์ก่อนเทรดผ่าน MetaTrader 5:</strong>
+              <ol>
+                <li>เปิดโปรแกรม MetaTrader 5 บน Windows และล็อกอินบัญชี Demo</li>
+                <li>กดปุ่ม <b>Algo Trading</b> ด้านบน MT5 ให้เป็นสีเขียว</li>
+                <li>ระบบจะจับคู่ชื่อ Symbol ที่มีต่อท้ายอัตโนมัติ (เช่น <code>XAUUSDm</code>, <code>XAUUSD.c</code>)</li>
+              </ol>
+            </div>
+            <div class="btn-row">
+              <button id="btnResetPaper" class="btn btn-ghost btn-sm" type="button">รีเซ็ตพอร์ต Paper Demo เป็น $10,000</button>
+            </div>
+          </div>
+
+          <!-- Column 2: Risk & AI Strategy -->
+          <div class="subcard">
+            <h3>การคุมความเสี่ยงและเกณฑ์ AI</h3>
+            <div class="two-col">
+              <label>ความเสี่ยงต่อไม้ (% ของ Equity)
+                <input id="cfgRiskPct" type="number" step="0.1" min="0.1" max="5" />
+              </label>
+              <label>ลิมิตขาดทุนรายวัน (%)
+                <input id="cfgDailyLossPct" type="number" step="0.5" min="0.5" max="20" />
+              </label>
+              <label>Max Drawdown รวม (%)
+                <input id="cfgMaxDdPct" type="number" step="0.5" min="1" max="50" />
+              </label>
+              <label>จำนวนไม้เปิดพร้อมกันสูงสุด
+                <input id="cfgMaxOpen" type="number" min="1" max="20" />
+              </label>
+              <label>Lot สูงสุดต่อไม้
+                <input id="cfgMaxLot" type="number" step="0.01" min="0.01" max="50" />
+              </label>
+              <label>Risk : Reward ขั้นต่ำ (1 : X)
+                <input id="cfgMinRR" type="number" step="0.1" min="1.0" max="5.0" />
+              </label>
+              <label>Pattern Confidence ขั้นต่ำ (0–1)
+                <input id="cfgMinPatConf" type="number" step="0.05" min="0.2" max="0.95" />
+              </label>
+              <label>ML Probability ขั้นต่ำ (0–1)
+                <input id="cfgMinMlConf" type="number" step="0.05" min="0.2" max="0.95" />
+              </label>
+              <label>เลื่อน SL กันทุนที่ (R)
+                <input id="cfgBreakevenR" type="number" step="0.1" min="0.3" max="5.0" />
+              </label>
+              <label>ความถี่สแกนอัตโนมัติ (วินาที)
+                <input id="cfgScanInterval" type="number" min="5" max="3600" />
+              </label>
+            </div>
+            <label>Timeframes ที่ให้ AI สแกน (คั่นด้วยจุลภาค เช่น M15, H1)
+              <input id="cfgTimeframes" type="text" placeholder="M15, H1" />
+            </label>
+            <label>Watchlist Symbols (คั่นด้วยจุลภาค)
+              <input id="cfgSymbols" type="text" placeholder="XAUUSD, EURUSD, GBPUSD, USDJPY, BTCUSD, US30, NAS100" />
+            </label>
+            <div class="btn-row modal-save-row">
+              <button class="btn btn-primary" type="submit">บันทึกการตั้งค่าทั้งหมด</button>
+            </div>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div id="toastStack" class="toast-stack" aria-live="polite"></div>
+</body>
+</html>

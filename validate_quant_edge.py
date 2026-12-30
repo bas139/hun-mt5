@@ -1,0 +1,133 @@
+"""CLI runner for Purged Rolling Walk-Forward, Monte Carlo Stress Test, Step-Lock A/B & Gemini A/B."""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime
+from pathlib import Path
+
+from src.backtest.quant_validation import (
+    compare_exit_modes_ab,
+    evaluate_gemini_ab_csv,
+    load_live_mt5_validation_dataset,
+    run_monte_carlo_stress_test,
+    run_rolling_walk_forward,
+)
+
+COMMON_FILES = Path(r"C:\Users\Admin\AppData\Roaming\MetaQuotes\Terminal\Common\Files")
+DEFAULT_AB_CSV = COMMON_FILES / "aq_gemini_ab_log.csv"
+REPORT_PATH = Path(__file__).resolve().parent / "reports" / "quant_validation_report.md"
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="AuraQuant Walk-Forward + Monte Carlo + A/B Validation")
+    parser.add_argument("--bars", type=int, default=8000, help="Historical bars per pair")
+    parser.add_argument("--folds", type=int, default=5, help="Rolling Walk-Forward OOS folds")
+    parser.add_argument("--embargo-hours", type=float, default=24.0, help="Purge gap between Train and Test (hours)")
+    parser.add_argument("--mc-runs", type=int, default=3000, help="Monte Carlo resampling runs")
+    parser.add_argument("--risk-pct", type=float, default=0.50, help="Risk per trade (%) for Monte Carlo DD")
+    parser.add_argument("--tp-r", type=float, default=1.50, help="Target R-multiple for A/B comparison")
+    parser.add_argument("--ab-csv", type=Path, default=DEFAULT_AB_CSV, help="Path to aq_gemini_ab_log.csv")
+    args = parser.parse_args()
+
+    pairs = [
+        ("XAUUSDc", "M5"),
+        ("EURUSDc", "M5"),
+        ("USDJPYc", "M5"),
+        ("AUDUSDc", "M5"),
+    ]
+    print(f"Loading MT5 bars ({args.bars}/pair) for Walk-Forward + Monte Carlo + 3-Way Step-Lock A/B...")
+    df, bars_cache, sources = load_live_mt5_validation_dataset(
+        pairs,
+        bars_per_pair=args.bars,
+        tp_r=args.tp_r,
+        allow_network=False,
+    )
+    if df.empty:
+        print("No samples extracted. Ensure MT5 is open and connected.")
+        return
+
+    print(f"Extracted {len(df):,} causal pattern samples | Sources: {sources}")
+    folds, oos_df = run_rolling_walk_forward(
+        df,
+        n_folds=args.folds,
+        embargo_hours=args.embargo_hours,
+        top_quantile=0.75,
+    )
+    ab_res = compare_exit_modes_ab(oos_df)
+    best_mode_key = max(ab_res.keys(), key=lambda k: ab_res[k].expectancy_r)
+    best_r = oos_df[f"r_{best_mode_key}"].to_numpy() if not oos_df.empty else []
+
+    mc_05 = run_monte_carlo_stress_test(best_r, n_runs=args.mc_runs, risk_pct=args.risk_pct)
+    mc_10 = run_monte_carlo_stress_test(best_r, n_runs=args.mc_runs, risk_pct=1.00)
+    gem_ab = evaluate_gemini_ab_csv(args.ab_csv, bars_by_sym_tf=bars_cache)
+
+    lines = [
+        f"# AuraQuant Quant Validation Report ({datetime.now().strftime('%Y-%m-%d %H:%M')})",
+        "",
+        f"- **Dataset:** `{len(df):,}` causal samples (`{sources}`) | TP=`{args.tp_r:.2f}R` | Embargo=`{args.embargo_hours:.0f}h`",
+        f"- **Total Concatenated OOS Trades:** `{len(oos_df)}` across `{len(folds)}` sequential rolling folds",
+        "",
+        "## 1. Rolling Walk-Forward (Purged Out-of-Sample Folds)",
+        "| Fold | Train Window | Test Window (OOS) | Embargo Purged | Thr | OOS Trades | WR % | PF | Expectancy (R) | Total R |",
+        "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for f in folds:
+        lines.append(
+            f"| {f.fold_idx} | {f.train_start}..{f.train_end} | {f.test_start}..{f.test_end} | "
+            f"{f.embargo_dropped} | {f.threshold:.4f} | {f.test_trades} | {f.win_rate_pct:.1f}% | "
+            f"{f.profit_factor:.2f} | {f.expectancy_r:+.3f}R | {f.total_r:+.2f}R |"
+        )
+
+    lines += [
+        "",
+        "## 2. 3-Way Exit A/B Test (Identical OOS Signals)",
+        "| Exit Mode | Trades | Win Rate | Avg Win (R) | Avg Loss (R) | Expectancy (R) | Profit Factor | Total R | Max DD (R) |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for key, label in [
+        ("baseline", "Baseline (Fixed SL/TP 1.5R)"),
+        ("simple_be", "Simple BE (1.0R -> +0.05R)"),
+        ("step_lock_5", "5-Step Profit-Trap Ladder"),
+    ]:
+        m = ab_res[key]
+        lines.append(
+            f"| {label} | {m.trades} | {m.win_rate_pct:.1f}% | {m.avg_win_r:+.3f}R | {m.avg_loss_r:+.3f}R | "
+            f"**{m.expectancy_r:+.4f}R** | **{m.profit_factor:.3f}** | {m.total_r:+.2f}R | {m.max_dd_r:.2f}R |"
+        )
+    lines.append(f"\n> **Best Expectancy Exit Mode on OOS:** `{best_mode_key}` (`{ab_res[best_mode_key].expectancy_r:+.4f}R/trade`, PF `{ab_res[best_mode_key].profit_factor:.3f}`)")
+
+    lines += [
+        "",
+        f"## 3. Monte Carlo Stress Test ({args.mc_runs:,} runs | Slippage 0.02–0.08R | Drop 7.5% Winners)",
+        "| Risk / Trade | Prob(Profit) | Median Return | 5th Pct Return | Median Max DD | **95th Pct Max DD** | 99th Pct Max DD |",
+        "| ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        f"| {mc_05.risk_pct:.2f}% | {mc_05.prob_profit_pct:.1f}% | {mc_05.median_return_pct:+.2f}% | {mc_05.p05_return_pct:+.2f}% | {mc_05.median_max_dd_pct:.2f}% | **{mc_05.p95_max_dd_pct:.2f}%** | {mc_05.p99_max_dd_pct:.2f}% |",
+        f"| {mc_10.risk_pct:.2f}% | {mc_10.prob_profit_pct:.1f}% | {mc_10.median_return_pct:+.2f}% | {mc_10.p05_return_pct:+.2f}% | {mc_10.median_max_dd_pct:.2f}% | **{mc_10.p95_max_dd_pct:.2f}%** | {mc_10.p99_max_dd_pct:.2f}% |",
+    ]
+
+    lines += ["", "## 4. Gemini API Critic Counterfactual A/B Log"]
+    if not gem_ab.get("exists") or gem_ab.get("rows", 0) == 0:
+        lines.append(
+            f"- Log file `{args.ab_csv}` currently has `0` entries — once `AuraQuant v5.16` runs, every Gemini APPROVE/REJECT/DOWNGRADE is automatically logged here for counterfactual A/B scoring."
+        )
+    else:
+        ap = gem_ab["approved"]
+        rj = gem_ab["rejected_counterfactual"]
+        dw = gem_ab["downgraded"]
+        lines += [
+            f"- Logged Decisions: `{gem_ab['rows']}` | Avg Latency: `{gem_ab['avg_latency_ms']} ms` | Avg Drift: `{gem_ab['avg_drift_sl_pct']}% SL` | Drift Aborts: `{gem_ab['drift_aborts']}`",
+            f"- **Gemini Approved:** `{ap.trades}` trades | WR `{ap.win_rate_pct:.1f}%` | Expectancy `{ap.expectancy_r:+.3f}R` | PF `{ap.profit_factor:.2f}`",
+            f"- **Gemini Rejected (Counterfactual):** `{rj.trades}` trades | WR `{rj.win_rate_pct:.1f}%` | Expectancy `{rj.expectancy_r:+.3f}R` | PF `{rj.profit_factor:.2f}`",
+            f"- **Gemini Downgraded:** `{dw.trades}` trades | WR `{dw.win_rate_pct:.1f}%` | Expectancy `{dw.expectancy_r:+.3f}R` | PF `{dw.profit_factor:.2f}`",
+        ]
+
+    report_md = "\n".join(lines) + "\n"
+    REPORT_PATH.parent.mkdir(parents=True, exist_ok=True)
+    REPORT_PATH.write_text(report_md, encoding="utf-8")
+    print("\n" + report_md)
+    print(f"Saved report -> {REPORT_PATH}")
+
+
+if __name__ == "__main__":
+    main()
