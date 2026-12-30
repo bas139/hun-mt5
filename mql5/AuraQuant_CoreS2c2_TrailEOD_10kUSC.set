@@ -1,0 +1,22 @@
+; AuraQuant Core Strategy S2c2 (Asian Box ORB Uncapped -> OnNewBar Trail 2.5 ATR + EOD Flat @ 20:45)
+; Pure Rule-Based (NO ML, NO Gemini) | Deposit: 10,000 USC | Risk: 0.50% | Fixed Delay: 100 ms
+; Parity Window: 2025.09.01 - 2025.11.29 | Unseen OOS Window: 2025.12.01 - 2026.12.30
+InpRiskPercent=0.50
+InpMaxLotSize=10.00
+InpMaxRiskOvershootMult=1.25
+InpUseChandelierTrail=true
+InpMagicNumber=202622
+InpAsianEndHourExcl=7
+InpMinAsianBars=16
+InpEntryStartHour=7
+InpEntryEndHour=15
+InpMinBoxH1Atr=0.60
+InpMaxBoxH1Atr=2.50
+InpMinSlAtr=1.50
+InpMaxSlAtr=2.50
+InpTrailStartR=1.00
+InpTrailAtrMult=2.50
+InpEodFlatHour=20
+InpEodFlatMinute=45
+InpMaxHoldBars=64
+InpLogParityEvents=true
