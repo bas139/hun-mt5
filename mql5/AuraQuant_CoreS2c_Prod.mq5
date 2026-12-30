@@ -6,12 +6,12 @@
 //|             Watchdog Heartbeat, Mobile Push, Compact HUD         |
 //+------------------------------------------------------------------+
 #property copyright "AuraQuant MT5"
-#property version   "1.00"
+#property version   "1.01"
 #property strict
 
 #include <Trade\Trade.mqh>
 
-#define AQ_S2C_VERSION "S2c2_Prod_1.00"
+#define AQ_S2C_VERSION "S2c2_Prod_1.01"
 
 //--- Inputs: Risk & Mode (Core S2c2 rules LOCKED 100% identical to validated Test EA)
 input group "=== Core S2c2 Risk & Mode ==="
@@ -37,12 +37,13 @@ input int    InpEodFlatMinute        = 45;     // EOD Flat minute
 input int    InpMaxHoldBars          = 64;     // Safety time stop in M15 bars
 
 input group "=== Production Safety, Ops & Notifications ==="
-input bool   InpAllowLiveAccount     = false;  // Safety gate: set true ONLY when ready for Live account
-input bool   InpEnableHeartbeat      = true;   // Write 60s Watchdog heartbeat (Common\Files\aq_hb_*.txt)
-input bool   InpPushNotifyMobile     = true;   // Mobile Push notifications (Entry/Close/Trail/MarketClosed)
-input bool   InpPushOnTrailMove      = false;  // Also Push when Chandelier Trail moves SL (off = quieter)
-input bool   InpShowHud              = true;   // Show compact HUD on chart
-input bool   InpLogParityEvents      = true;   // Print structured entry/exit/reject log lines
+input bool   InpAllowLiveAccount      = false;  // Safety gate: set true ONLY when ready for Live account
+input double InpEmergencyMaxSpreadUSD = 3.00;   // Emergency Flash-Crash Max Spread cap (USD, 0=off; actual max=0.50)
+input bool   InpEnableHeartbeat       = true;   // Write 60s Watchdog heartbeat (Common\Files\aq_hb_*.txt)
+input bool   InpPushNotifyMobile      = true;   // Mobile Push notifications (Entry/Close/Trail/MarketClosed)
+input bool   InpPushOnTrailMove       = false;  // Also Push when Chandelier Trail moves SL (off = quieter)
+input bool   InpShowHud               = true;   // Show compact HUD on chart
+input bool   InpLogParityEvents       = true;   // Print structured entry/exit/reject log lines
 
 //--- Runtime Globals
 CTrade   g_trade;
@@ -262,7 +263,9 @@ void ReconstructStateFromBrokerOnInit()
       }
    }
 
-   // 2. If an open position exists, recover missing PeakFav / HeldBars from closed M15 bars since open
+   // 2. If an open position exists, ALWAYS rescan all closed PERIOD_M15 bars since entry
+   //    (even when g_posTicket == tk && g_posInitSlDist > 0) so offline/crash gaps never miss
+   //    PeakFav (+1.0R Chandelier Trail trigger), HeldBars, or EOD Flat!
    ulong tk = 0;
    if(HasOurPosition(tk) && PositionSelectByTicket(tk))
    {
@@ -273,35 +276,58 @@ void ReconstructStateFromBrokerOnInit()
       long openDay = (long)(openT / 86400);
       if(openDay > g_lastTradedDay) g_lastTradedDay = openDay;
 
-      bool needRebuild = (g_posTicket != tk || g_posInitSlDist <= 0.0);
-      if(needRebuild)
+      bool   sameTicket  = (g_posTicket == tk);
+      double savedInitSl = sameTicket ? g_posInitSlDist   : 0.0;
+      double savedPeak   = sameTicket ? g_posPeakFav      : 0.0;
+      int    savedBars   = sameTicket ? g_posHeldBars     : 0;
+      bool   savedPend   = sameTicket ? g_pendingEodClose : false;
+
+      g_posTicket = tk;
+      if(savedInitSl > 0.0)
       {
-         g_posTicket = tk;
+         // Preserve original InitSlDist (curSl may already have been trailed closer to price)
+         g_posInitSlDist = savedInitSl;
+      }
+      else
+      {
          double a14Buf[1];
          double fallbackSl = (CopyBuffer(g_hAtr14, 0, 1, 1, a14Buf) == 1 && a14Buf[0] > 0.0)
                              ? (InpMinSlAtr * a14Buf[0]) : (15.0);
          g_posInitSlDist = (curSl > 0.0) ? MathAbs(openPx - curSl) : fallbackSl;
-         g_posPeakFav = 0.0;
-         g_posHeldBars = 0;
-         g_pendingEodClose = false;
-
-         MqlRates hist[];
-         int copied = CopyRates(_Symbol, PERIOD_CURRENT, 1, 96, hist);
-         for(int i = 0; i < copied; i++)
-         {
-            if(hist[i].time < (datetime)((openT / 900) * 900)) continue;
-            g_posHeldBars++;
-            double fav = (dir > 0) ? (hist[i].high - openPx) : (openPx - hist[i].low);
-            if(fav > g_posPeakFav) g_posPeakFav = fav;
-            MqlDateTime dti;
-            TimeToStruct(hist[i].time, dti);
-            if(dti.hour > InpEodFlatHour || (dti.hour == InpEodFlatHour && dti.min >= InpEodFlatMinute))
-               g_pendingEodClose = true;
-         }
-         PrintFormat("Crash Recovery [%s #%I64u]: rebuilt InitSl=%.3f PeakFav=%.3f HeldBars=%d PendingEOD=%s",
-                     _Symbol, tk, g_posInitSlDist, g_posPeakFav, g_posHeldBars, (g_pendingEodClose ? "YES" : "NO"));
-         SaveRuntimeState();
       }
+
+      datetime openBarTime = (datetime)((openT / 900) * 900);
+      double scannedPeak = 0.0;
+      int    scannedBars = 0;
+      bool   scannedEod  = false;
+
+      MqlRates hist[];
+      ArraySetAsSeries(hist, false);
+      int copied = CopyRates(_Symbol, PERIOD_M15, 1, 192, hist);
+      for(int i = 0; i < copied; i++)
+      {
+         if(hist[i].time < openBarTime) continue;
+         scannedBars++;
+         double fav = (dir > 0) ? (hist[i].high - openPx) : (openPx - hist[i].low);
+         if(fav > scannedPeak) scannedPeak = fav;
+         MqlDateTime dti;
+         TimeToStruct(hist[i].time, dti);
+         long barDay = (long)(hist[i].time / 86400);
+         if(barDay > openDay ||
+            dti.hour > InpEodFlatHour ||
+            (dti.hour == InpEodFlatHour && dti.min >= InpEodFlatMinute) ||
+            (InpMaxHoldBars > 0 && scannedBars >= InpMaxHoldBars))
+            scannedEod = true;
+      }
+
+      g_posPeakFav      = MathMax(savedPeak, scannedPeak);
+      g_posHeldBars     = MathMax(savedBars, scannedBars);
+      g_pendingEodClose = (savedPend || scannedEod);
+
+      PrintFormat("Crash Recovery [%s #%I64u]: InitSl=%.3f PeakFav=%.3f (saved=%.3f, scan=%.3f) HeldBars=%d (saved=%d, scan=%d) PendingEOD=%s",
+                  _Symbol, tk, g_posInitSlDist, g_posPeakFav, savedPeak, scannedPeak,
+                  g_posHeldBars, savedBars, scannedBars, (g_pendingEodClose ? "YES" : "NO"));
+      SaveRuntimeState();
    }
    else if(g_posTicket != 0)
    {
@@ -516,6 +542,148 @@ bool TryClosePositionSafe(ulong tk, const string reason, datetime exitBarStamp)
 }
 
 //+------------------------------------------------------------------+
+//| Safe Order Open (Emergency Spread + StopsLevel + No-Double Retry)|
+//+------------------------------------------------------------------+
+bool TryOpenPositionSafe(int direction, double lot, double slDist, const string comment,
+                         double &outEntryPx, double &outSlPx, uint &outLastRetcode,
+                         bool &outSkippedGuard, string &outSkipReason)
+{
+   outEntryPx      = 0.0;
+   outSlPx         = 0.0;
+   outLastRetcode  = 0;
+   outSkippedGuard = false;
+   outSkipReason   = "";
+
+   for(int attempt = 0; attempt <= 2; attempt++)
+   {
+      // CRITICAL: Before initial send AND before every retry, confirm Magic 202628 has NO open position
+      // so transient timeout/requote responses can NEVER cause a double entry!
+      ulong existingTk = 0;
+      if(HasOurPosition(existingTk))
+      {
+         if(PositionSelectByTicket(existingTk))
+         {
+            outEntryPx = PositionGetDouble(POSITION_PRICE_OPEN);
+            outSlPx    = PositionGetDouble(POSITION_SL);
+         }
+         if(attempt > 0)
+            PrintFormat("AuraQuant S2c2 [%s]: Retry %d aborted — position #%I64u (Magic %I64d) already open!",
+                        _Symbol, attempt, existingTk, InpMagicNumber);
+         return true;
+      }
+
+      if(!IsTradeSessionOpenNow())
+      {
+         outSkippedGuard = true;
+         outSkipReason   = "ตลาดปิดทำการ (งดเปิดออเดอร์)";
+         return false;
+      }
+
+      double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+      double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+      if(bid <= 0.0 || ask <= 0.0)
+      {
+         outLastRetcode = TRADE_RETCODE_PRICE_OFF;
+         if(attempt == 2) return false;
+         if(!g_isTester) Sleep(150);
+         continue;
+      }
+
+      double curSpread = MathMax(0.0, ask - bid);
+      if(InpEmergencyMaxSpreadUSD > 0.0 && curSpread > InpEmergencyMaxSpreadUSD)
+      {
+         outSkippedGuard = true;
+         outSkipReason   = StringFormat("ข้ามไม้: Spread ฉุกเฉิน %.2f > %.2f USD", curSpread, InpEmergencyMaxSpreadUSD);
+         if(InpLogParityEvents)
+            PrintFormat("EMERGENCY_SPREAD_SKIP|%s|%s|spread=%.3f>cap=%.2f",
+                        TimeToString(TimeCurrent(), TIME_DATE|TIME_MINUTES),
+                        (direction > 0 ? "BUY" : "SELL"), curSpread, InpEmergencyMaxSpreadUSD);
+         return false;
+      }
+
+      double minStop = (double)MathMax(SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL),
+                                       SymbolInfoInteger(_Symbol, SYMBOL_TRADE_FREEZE_LEVEL)) * _Point;
+      if(slDist <= minStop + _Point)
+      {
+         outSkippedGuard = true;
+         outSkipReason   = StringFormat("ข้ามไม้: SL %.2f <= StopsLevel %.2f", slDist, minStop);
+         if(InpLogParityEvents)
+            PrintFormat("STOPS_LEVEL_SKIP|%s|%s|slDist=%.3f<=minStop=%.3f",
+                        TimeToString(TimeCurrent(), TIME_DATE|TIME_MINUTES),
+                        (direction > 0 ? "BUY" : "SELL"), slDist, minStop);
+         return false;
+      }
+
+      double entryPx = (direction > 0) ? ask : bid;
+      double slPx    = NormalizeDouble((direction > 0) ? (entryPx - slDist) : (entryPx + slDist), _Digits);
+
+      bool sent = (direction > 0)
+                  ? g_trade.Buy(lot, _Symbol, 0.0, slPx, 0.0, comment)
+                  : g_trade.Sell(lot, _Symbol, 0.0, slPx, 0.0, comment);
+      if(sent)
+      {
+         outEntryPx = entryPx;
+         outSlPx    = slPx;
+         return true;
+      }
+
+      outLastRetcode = g_trade.ResultRetcode();
+      if(!IsTransientRetcode(outLastRetcode) || attempt == 2)
+         return false;
+
+      PrintFormat("AuraQuant S2c2 [%s]: Open transient rc=%u (%s) — retry %d/2 after position check",
+                  _Symbol, outLastRetcode, g_trade.ResultRetcodeDescription(), attempt + 1);
+      if(!g_isTester) Sleep(150);
+   }
+   return false;
+}
+
+void ProcessPendingEodCloseIfDue(const string sourceTag)
+{
+   if(g_pendingEodClose && TimeCurrent() >= g_nextCloseRetryTs)
+   {
+      ulong pendTk = 0;
+      if(HasOurPosition(pendTk))
+         TryClosePositionSafe(pendTk, sourceTag + " Pending EOD", iTime(_Symbol, PERIOD_M15, 0));
+      else
+      {
+         g_pendingEodClose = false;
+         g_marketClosedAlertSent = false;
+         SaveRuntimeState();
+      }
+      return;
+   }
+
+   // OnTimer backstop: catch EOD / next-day unclosed positions even if no new ticks arrive
+   if(sourceTag == "OnTimer" && TimeCurrent() >= g_nextCloseRetryTs)
+   {
+      ulong openTk = 0;
+      if(HasOurPosition(openTk))
+      {
+         MqlRates r1[1];
+         if(CopyRates(_Symbol, PERIOD_M15, 1, 1, r1) == 1)
+         {
+            MqlDateTime dt1;
+            TimeToStruct(r1[0].time, dt1);
+            bool isEod = (dt1.hour > InpEodFlatHour || (dt1.hour == InpEodFlatHour && dt1.min >= InpEodFlatMinute));
+            bool isNextDay = false;
+            if(PositionSelectByTicket(openTk))
+            {
+               long openDay = (long)((datetime)PositionGetInteger(POSITION_TIME) / 86400);
+               long bar1Day = (long)(r1[0].time / 86400);
+               isNextDay = (bar1Day > openDay);
+            }
+            if(isEod || isNextDay)
+            {
+               g_pendingEodClose = true;
+               TryClosePositionSafe(openTk, "OnTimer EOD 20:45", r1[0].time);
+            }
+         }
+      }
+   }
+}
+
+//+------------------------------------------------------------------+
 //| Exact Asian Box Reconstruction (Stateless, 100% Python Parity)   |
 //+------------------------------------------------------------------+
 bool ComputeAsianBoxForDay(long targetDay, double &outHi, double &outLo, int &outCnt)
@@ -525,7 +693,8 @@ bool ComputeAsianBoxForDay(long targetDay, double &outHi, double &outLo, int &ou
    outCnt = 0;
 
    MqlRates hist[];
-   int copied = CopyRates(_Symbol, PERIOD_CURRENT, 1, 96, hist);
+   ArraySetAsSeries(hist, false);
+   int copied = CopyRates(_Symbol, PERIOD_M15, 1, 96, hist);
    if(copied <= 0) return false;
 
    for(int i = 0; i < copied; i++)
@@ -609,7 +778,9 @@ void UpdateCompactHud()
    string liveTag = (AccountInfoInteger(ACCOUNT_TRADE_MODE) == ACCOUNT_TRADE_MODE_REAL)
                     ? (InpAllowLiveAccount ? "LIVE ทำงานจริง" : "LIVE ถูกบล็อก")
                     : "DEMO";
-   color titleClr = (AccountInfoInteger(ACCOUNT_TRADE_MODE) == ACCOUNT_TRADE_MODE_REAL && !InpAllowLiveAccount)
+   bool wrongTf = (Period() != PERIOD_M15);
+   if(wrongTf) liveTag = "ผิด TF! เปลี่ยนเป็น M15";
+   color titleClr = (wrongTf || (AccountInfoInteger(ACCOUNT_TRADE_MODE) == ACCOUNT_TRADE_MODE_REAL && !InpAllowLiveAccount))
                     ? C'248,113,113' : C'245,196,81';
 
    string curUnit = AccountInfoString(ACCOUNT_CURRENCY);
@@ -641,13 +812,19 @@ int OnInit()
    g_isVisual = (MQLInfoInteger(MQL_VISUAL_MODE) != 0);
 
    if(Period() != PERIOD_M15)
-      Print("WARNING: AuraQuant_CoreS2c_Prod is locked for M15!");
+   {
+      PrintFormat("WARNING [%s]: Chart TF is %s (NOT M15)! New entries are BLOCKED until switched back to M15 (open position EOD/Trail remains active on PERIOD_M15).",
+                  _Symbol, EnumToString(Period()));
+      g_hudStatusLine  = StringFormat("สถานะ: บล็อกเปิดไม้ใหม่ — กรุณาเปลี่ยนกราฟกลับเป็น M15 (ตอนนี้ %s)", EnumToString(Period()));
+      g_hudStatusColor = C'248,113,113';
+   }
 
    g_trade.SetExpertMagicNumber(InpMagicNumber);
-   g_trade.SetDeviationInPoints(30);
+   ulong devPts = (ulong)MathMax(30.0, MathRound(0.50 / MathMax(_Point, 1e-9)));
+   g_trade.SetDeviationInPoints(devPts);
    g_trade.SetTypeFillingBySymbol(_Symbol);
 
-   g_hAtr14   = iATR(_Symbol, PERIOD_CURRENT, 14);
+   g_hAtr14   = iATR(_Symbol, PERIOD_M15, 14);
    g_hH1Ema20 = iMA(_Symbol, PERIOD_H1, 20, 0, MODE_EMA, PRICE_CLOSE);
    g_hH1Ema50 = iMA(_Symbol, PERIOD_H1, 50, 0, MODE_EMA, PRICE_CLOSE);
    g_hH1Atr14 = iATR(_Symbol, PERIOD_H1, 14);
@@ -709,6 +886,7 @@ void OnDeinit(const int reason)
 void OnTimer()
 {
    if(g_isTester) return;
+   ProcessPendingEodCloseIfDue("OnTimer");
    WriteHeartbeatFile();
    UpdateCompactHud();
 }
@@ -724,7 +902,7 @@ void OnTradeTransaction(const MqlTradeTransaction &trans, const MqlTradeRequest 
          if(entry == DEAL_ENTRY_OUT && magic == InpMagicNumber &&
             HistoryDealGetString(trans.deal, DEAL_SYMBOL) == _Symbol)
          {
-            g_lastExitBarTime = iTime(_Symbol, PERIOD_CURRENT, 0);
+            g_lastExitBarTime = iTime(_Symbol, PERIOD_M15, 0);
             double px  = HistoryDealGetDouble(trans.deal, DEAL_PRICE);
             double pnl = HistoryDealGetDouble(trans.deal, DEAL_PROFIT)
                        + HistoryDealGetDouble(trans.deal, DEAL_SWAP)
@@ -853,27 +1031,16 @@ void ManageOpenPositionOnNewBar(const MqlRates &bar1, double atr1)
 void OnTick()
 {
    // 0. If a previous EOD close hit Market Closed (e.g. Black Friday 19:44 UTC), close immediately once market reopens!
-   if(g_pendingEodClose && TimeCurrent() >= g_nextCloseRetryTs)
-   {
-      ulong pendTk = 0;
-      if(HasOurPosition(pendTk))
-         TryClosePositionSafe(pendTk, "Market Reopen EOD", iTime(_Symbol, PERIOD_CURRENT, 0));
-      else
-      {
-         g_pendingEodClose = false;
-         g_marketClosedAlertSent = false;
-         SaveRuntimeState();
-      }
-   }
+   ProcessPendingEodCloseIfDue("OnTick");
 
-   // Strictly OnNewBar execution for ALL strategy logic (100% Python & Test EA parity)
-   datetime bar0Time = iTime(_Symbol, PERIOD_CURRENT, 0);
+   // Strictly OnNewBar execution on PERIOD_M15 for ALL strategy logic (100% Python & Test EA parity)
+   datetime bar0Time = iTime(_Symbol, PERIOD_M15, 0);
    if(bar0Time == 0 || bar0Time == g_lastBarTime)
       return;
    g_lastBarTime = bar0Time;
 
    MqlRates r1[1];
-   if(CopyRates(_Symbol, PERIOD_CURRENT, 1, 1, r1) != 1)
+   if(CopyRates(_Symbol, PERIOD_M15, 1, 1, r1) != 1)
       return;
    MqlRates bar1 = r1[0];
 
@@ -892,8 +1059,18 @@ void OnTick()
    g_hudTrendLine  = StringFormat("เทรนด์หลัก (H1): %s  |  ATR: H1 %.1f / M15 %.1f", h1DirStr, ha, a14);
    g_hudTrendColor = (h1Ema20[0] > h1Ema50[0]) ? C'74,222,128' : ((h1Ema20[0] < h1Ema50[0]) ? C'251,146,146' : C'203,213,225');
 
-   // 1. Manage open position strictly on closed bar1 (EOD Flat + OnNewBar Chandelier Trail)
+   // 1. Manage open position strictly on closed M15 bar1 (EOD Flat + OnNewBar Chandelier Trail)
+   //    Runs BEFORE Timeframe block so open positions stay protected even if chart TF is changed by mistake!
    ManageOpenPositionOnNewBar(bar1, a14);
+
+   // 1b. Strict Timeframe Lock: block ALL new entries if chart is not on PERIOD_M15
+   if(Period() != PERIOD_M15)
+   {
+      g_hudStatusLine  = StringFormat("สถานะ: บล็อกเปิดไม้ใหม่ — กรุณาเปลี่ยนกราฟกลับเป็น M15 (ตอนนี้ %s)", EnumToString(Period()));
+      g_hudStatusColor = C'248,113,113';
+      UpdateCompactHud();
+      return;
+   }
 
    // 2. Demo-First Live Account Safety Gate (never blocks Strategy Tester!)
    if(!g_isTester && !InpAllowLiveAccount && AccountInfoInteger(ACCOUNT_TRADE_MODE) == ACCOUNT_TRADE_MODE_REAL)
@@ -1016,22 +1193,15 @@ void OnTick()
       return;
    }
 
-   if(!IsTradeSessionOpenNow())
-   {
-      g_hudStatusLine  = "สถานะ: ตลาดปิดทำการ (งดเปิดออเดอร์)";
-      g_hudStatusColor = C'251,191,36';
-      UpdateCompactHud();
-      return;
-   }
-
-   double entryPx = (direction > 0) ? SymbolInfoDouble(_Symbol, SYMBOL_ASK) : SymbolInfoDouble(_Symbol, SYMBOL_BID);
-   double slPx    = NormalizeDouble((direction > 0) ? (entryPx - slDist) : (entryPx + slDist), _Digits);
    string tag     = InpUseChandelierTrail ? "S2c2" : "S2c1";
    string comment = InpUseChandelierTrail ? "AQ_S2c2_Prod" : "AQ_S2c1_Prod";
 
-   bool ok = (direction > 0)
-             ? g_trade.Buy(lot, _Symbol, 0.0, slPx, 0.0, comment)
-             : g_trade.Sell(lot, _Symbol, 0.0, slPx, 0.0, comment);
+   double entryPx = 0.0, slPx = 0.0;
+   uint   lastRc = 0;
+   bool   skippedGuard = false;
+   string skipReason = "";
+   bool ok = TryOpenPositionSafe(direction, lot, slDist, comment,
+                                 entryPx, slPx, lastRc, skippedGuard, skipReason);
 
    if(ok)
    {
@@ -1060,10 +1230,15 @@ void OnTick()
       g_hudStatusLine  = StringFormat("สถานะ: เปิดไม้ %s %.2f lot แล้ว (เสี่ยง %.2f%%)", (direction > 0 ? "BUY" : "SELL"), lot, actualRiskPct);
       g_hudStatusColor = C'74,222,128';
    }
+   else if(skippedGuard)
+   {
+      g_hudStatusLine  = "สถานะ: " + skipReason;
+      g_hudStatusColor = C'251,191,36';
+   }
    else
    {
-      PrintFormat("AuraQuant S2c2 OPEN FAILED [%s]: rc=%u (%s)", _Symbol, g_trade.ResultRetcode(), g_trade.ResultRetcodeDescription());
-      g_hudStatusLine  = StringFormat("สถานะ: เปิดไม้ไม่สำเร็จ (rc=%u)", g_trade.ResultRetcode());
+      PrintFormat("AuraQuant S2c2 OPEN FAILED [%s]: rc=%u (%s)", _Symbol, lastRc, g_trade.ResultRetcodeDescription());
+      g_hudStatusLine  = StringFormat("สถานะ: เปิดไม้ไม่สำเร็จ (rc=%u)", lastRc);
       g_hudStatusColor = C'248,113,113';
    }
    UpdateCompactHud();
