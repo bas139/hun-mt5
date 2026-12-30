@@ -19,7 +19,7 @@ except Exception:  # pragma: no cover
 
 from src.data.market_feed import MarketDataFeed
 from src.data.symbols import get_symbol_spec
-from src.ml.indicators import adx_indicators, ema, macd, rsi
+from src.ml.indicators import mt5_adx, mt5_atr, mt5_ema, mt5_macd, mt5_rsi
 from src.ml.mt5_ea_trainer import (
     EA_FEATURE_NAMES,
     HTF2_STR_MAP,
@@ -29,10 +29,12 @@ from src.ml.mt5_ea_trainer import (
     _compute_htf_lookup,
     _fetch_mt5_or_feed,
     _get_live_mt5_spread,
+    _htf_bias_from_ema,
+    compute_mt5_sr_context,
 )
 from src.patterns.candlestick import detect_candlestick_patterns
 from src.patterns.chart_patterns import detect_chart_patterns
-from src.patterns.pivots import Pivot, compute_atr_array, detect_support_resistance
+from src.patterns.pivots import Pivot, detect_support_resistance
 
 
 @dataclass(frozen=True)
@@ -207,18 +209,14 @@ def extract_validation_frame_from_df(
     times = df["time"].to_numpy(dtype=np.int64)
 
     c_s, h_s, l_s = pd.Series(closes), pd.Series(highs), pd.Series(lows)
-    atr14 = compute_atr_array(highs, lows, closes, 14)
-    atr50 = compute_atr_array(highs, lows, closes, 50)
-    e20 = ema(c_s, 20).to_numpy(dtype=np.float64)
-    e50 = ema(c_s, 50).to_numpy(dtype=np.float64)
-    e200 = ema(c_s, 200).to_numpy(dtype=np.float64)
-    rsi14 = rsi(c_s, 14).to_numpy(dtype=np.float64)
-    _, _, mh_s = macd(c_s)
-    mh_arr = mh_s.to_numpy(dtype=np.float64)
-    adx14, pdi, mdi = adx_indicators(h_s, l_s, c_s, 14)
-    adx_arr = adx14.to_numpy(dtype=np.float64)
-    pdi_arr = pdi.to_numpy(dtype=np.float64)
-    mdi_arr = mdi.to_numpy(dtype=np.float64)
+    atr14 = mt5_atr(highs, lows, closes, 14)
+    atr50 = mt5_atr(highs, lows, closes, 50)
+    e20 = mt5_ema(closes, 20)
+    e50 = mt5_ema(closes, 50)
+    e200 = mt5_ema(closes, 200)
+    rsi14 = mt5_rsi(closes, 14)
+    _, _, mh_arr = mt5_macd(closes, 12, 26, 9)
+    adx_arr, pdi_arr, mdi_arr = mt5_adx(highs, lows, closes, 14)
 
     sma20 = c_s.rolling(20).mean().to_numpy(dtype=np.float64)
     std20 = c_s.rolling(20).std().to_numpy(dtype=np.float64)
@@ -228,12 +226,12 @@ def extract_validation_frame_from_df(
     tf_up = tf_str.upper()
     htf1_sec = TF_SECONDS.get(HTF_STR_MAP.get(tf_up, "H1"), 3600)
     htf2_sec = TF_SECONDS.get(HTF2_STR_MAP.get(tf_up, "H4"), 14400)
-    ht1_times, ht1_bias, ht1_adx, ht1_slope = _compute_htf_lookup(htf_df, htf1_sec)
-    ht2_times, ht2_bias, ht2_adx, ht2_slope = (
-        _compute_htf_lookup(htf2_df, htf2_sec) if htf2_df is not None else (ht1_times, ht1_bias, ht1_adx, ht1_slope)
+    ht1_times, ht1_e20, ht1_e50, ht1_adx, ht1_slope = _compute_htf_lookup(htf_df, htf1_sec)
+    ht2_times, ht2_e20, ht2_e50, ht2_adx, ht2_slope = (
+        _compute_htf_lookup(htf2_df, htf2_sec) if htf2_df is not None else (ht1_times, ht1_e20, ht1_e50, ht1_adx, ht1_slope)
     )
-    d1_times, d1_bias_arr, d1_adx_arr, d1_slope_arr = (
-        _compute_htf_lookup(d1_df, 86400) if d1_df is not None else (ht2_times, ht2_bias, ht2_adx, ht2_slope)
+    d1_times, d1_e20, d1_e50, d1_adx_arr, d1_slope_arr = (
+        _compute_htf_lookup(d1_df, 86400) if d1_df is not None else (ht2_times, ht2_e20, ht2_e50, ht2_adx, ht2_slope)
     )
 
     left, right = 3, 2
@@ -337,17 +335,24 @@ def extract_validation_frame_from_df(
             pat_conf = min(0.96, pat_conf + 0.10)
         pat_grp = PAT_GROUP_MAP.get(pat_name, 5.0)
 
-        def _lookup(t_arr: np.ndarray, b_arr: np.ndarray, a_arr: np.ndarray, s_arr: np.ndarray, fallback: tuple[int, float, float]) -> tuple[int, float, float]:
+        def _lookup(
+            t_arr: np.ndarray,
+            e20_arr: np.ndarray,
+            e50_arr: np.ndarray,
+            a_arr: np.ndarray,
+            s_arr: np.ndarray,
+            fallback: tuple[int, float, float],
+        ) -> tuple[int, float, float]:
             if len(t_arr) == 0:
                 return fallback
             idx = int(np.searchsorted(t_arr, times[t], side="right")) - 1
             if idx < 0:
                 return fallback
-            return int(b_arr[idx]), float(a_arr[idx]), float(s_arr[idx])
+            return _htf_bias_from_ema(float(closes[t]), float(e20_arr[idx]), float(e50_arr[idx])), float(a_arr[idx]), float(s_arr[idx])
 
-        htf1_b, htf1_a, htf1_s = _lookup(ht1_times, ht1_bias, ht1_adx, ht1_slope, (0, float(adx_arr[t]), 0.0))
-        htf2_b, htf2_a, htf2_s = _lookup(ht2_times, ht2_bias, ht2_adx, ht2_slope, (htf1_b, htf1_a, htf1_s))
-        d1_b, d1_a, d1_s = _lookup(d1_times, d1_bias_arr, d1_adx_arr, d1_slope_arr, (htf2_b, htf2_a, htf2_s))
+        htf1_b, htf1_a, htf1_s = _lookup(ht1_times, ht1_e20, ht1_e50, ht1_adx, ht1_slope, (0, float(adx_arr[t]), 0.0))
+        htf2_b, htf2_a, htf2_s = _lookup(ht2_times, ht2_e20, ht2_e50, ht2_adx, ht2_slope, (htf1_b, htf1_a, htf1_s))
+        d1_b, d1_a, d1_s = _lookup(d1_times, d1_e20, d1_e50, d1_adx_arr, d1_slope_arr, (htf2_b, htf2_a, htf2_s))
 
         net_chg = abs(closes[t] - closes[t - 14])
         sum_diff = float(np.sum(np.abs(np.diff(closes[t - 14 : t + 1]))))
@@ -375,10 +380,9 @@ def extract_validation_frame_from_df(
         ret3_atr = direction * (closes[t] - closes[t - 3]) / atr_val
         ret8_atr = direction * (closes[t] - closes[t - 8]) / atr_val
 
-        sup_dists = [abs(closes[t] - z.level) / atr_val for z in sr_zones if z.kind == "support"]
-        res_dists = [abs(z.level - closes[t]) / atr_val for z in sr_zones if z.kind == "resistance"]
-        dist_sup = min(sup_dists, default=5.0)
-        dist_res = min(res_dists, default=5.0)
+        near_sup, near_res = compute_mt5_sr_context(causal_pivots, float(closes[t]), atr_val)
+        dist_sup = (abs(closes[t] - near_sup) / atr_val) if near_sup > 0.0 else 5.0
+        dist_res = (abs(near_res - closes[t]) / atr_val) if near_res > 0.0 else 5.0
         dist_obstacle = dist_res if direction > 0 else dist_sup
         dist_ally = dist_sup if direction > 0 else dist_res
 
@@ -755,7 +759,7 @@ def evaluate_gemini_ab_csv(
         highs = df_bars["high"].to_numpy(dtype=np.float64)
         lows = df_bars["low"].to_numpy(dtype=np.float64)
         closes = df_bars["close"].to_numpy(dtype=np.float64)
-        atr14 = compute_atr_array(highs, lows, closes, 14)
+        atr14 = mt5_atr(highs, lows, closes, 14)
         res = simulate_exit_modes_on_bars(
             direction=direction,
             entry=entry_px,

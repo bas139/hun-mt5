@@ -16,6 +16,7 @@ enum ENUM_AI_API_PROVIDER
 struct ApiEntryVerdict
 {
    bool   called;
+   bool   api_error;
    bool   approved;
    int    confidence;
    int    tranches;
@@ -26,6 +27,7 @@ struct ApiEntryVerdict
 struct ApiExitVerdict
 {
    bool   called;
+   bool   api_error;
    bool   should_close;
    string reason;
    string status_text;
@@ -540,6 +542,7 @@ ApiEntryVerdict AQ_AskApiEntryDecision(ENUM_AI_API_PROVIDER provider, const stri
 {
    ApiEntryVerdict v;
    v.called      = false;
+   v.api_error   = false;
    v.approved    = true;
    v.confidence  = 0;
    v.tranches    = localTranches;
@@ -552,7 +555,10 @@ ApiEntryVerdict AQ_AskApiEntryDecision(ENUM_AI_API_PROVIDER provider, const stri
    if(StringLen(cachedModel) == 0)
       cachedModel = AQ_ResolveApiModel(provider, apiKey, userModel, timeoutMs, v.status_text);
    if(StringLen(cachedModel) == 0)
+   {
+      v.api_error = true;
       return v;
+   }
 
    string dirStr  = (dir > 0) ? "BUY" : "SELL";
    string htf1Str = (htf1Bias > 0) ? "UP(HH/HL)" : ((htf1Bias < 0) ? "DOWN(LH/LL)" : "SIDEWAY");
@@ -565,7 +571,7 @@ ApiEntryVerdict AQ_AskApiEntryDecision(ENUM_AI_API_PROVIDER provider, const stri
       quantTier = "GRADE A (TOP 9% STRONG QUANT EDGE)";
 
    string prompt = StringFormat(
-      "[ROLE & MINDSET] You are a disciplined Senior Price Action Trader & Risk Manager for AuraQuant v5.15 on %s (%s). Principle: 'No Trade is a Position' — never guess or invent levels not in the data.\n"
+      "[ROLE & MINDSET] You are a disciplined Senior Price Action Trader & Risk Manager for AuraQuant v5.17 on %s (%s). Principle: 'No Trade is a Position' — never guess or invent levels not in the data.\n"
       "[STEP 1: MARKET CONTEXT] Verify trend structure (HTF1=%s ADX=%.1f, HTF2=%s ADX=%.1f, D1=%s ADX=%.1f), Key Levels (Support=%.*f, Resistance=%.*f, EMA20=%.*f, EMA50=%.*f), and Location=%s (reduce confidence or REJECT if reversal floats in MID_RANGE without breakout momentum).\n"
       "[STEP 2: CANDLESTICK VALIDATION] Inspect the closed OHLCV bars for strict proportions: Hammer/Dragonfly Doji or Shooting Star/Gravestone Doji (wick>=2x body, tiny opposite wick), Confirmed Inverted Hammer/Hanging Man, Full Engulfing, Piercing Line/Dark Cloud (>50%% penetration), Morning/Evening Star, Three White Soldiers/Black Crows, Marubozu, Rising/Falling Three Methods. REJECT raw Doji/Spinning Top/Harami indecision traps.\n"
       "[STEP 3: CONFLUENCE & RISK FILTER] Check 4 factors: (1) Location at Key Zone/Sweep, (2) Volume confirmation (V on latest closed bar, VolRatio=%.2fx), (3) Closed-bar confirmation (already closed), (4) R:R & News (Trade R:R=1:%.2f, BarrierRR=1:%.2f; REJECT if opposing wall blocks profit with BarrierRR < 1.25 or hostile Medium/High news < 20m).\n"
@@ -598,7 +604,8 @@ ApiEntryVerdict AQ_AskApiEntryDecision(ENUM_AI_API_PROVIDER provider, const stri
    {
       if(StringFind(errText, "404") >= 0 && StringCompare(userModel, "auto", false) == 0)
          cachedModel = "";
-      v.approved    = true; // Fallback safely to local 3-seed LightGBM + sniper guards
+      v.api_error   = true;
+      v.approved    = true; // Fallback safely to local 5-seed LightGBM + sniper guards
       v.confidence  = (int)MathRound(mlWinProb * 100.0);
       v.tranches    = localTranches;
       v.status_text = errText + " -> ใช้ AI ในเครื่อง";
@@ -648,6 +655,7 @@ ApiExitVerdict AQ_AskApiExitDecision(ENUM_AI_API_PROVIDER provider, const string
 {
    ApiExitVerdict v;
    v.called       = false;
+   v.api_error    = false;
    v.should_close = false;
    v.reason       = "";
    v.status_text  = "";
@@ -658,7 +666,10 @@ ApiExitVerdict AQ_AskApiExitDecision(ENUM_AI_API_PROVIDER provider, const string
    if(StringLen(cachedModel) == 0)
       cachedModel = AQ_ResolveApiModel(provider, apiKey, userModel, timeoutMs, v.status_text);
    if(StringLen(cachedModel) == 0)
+   {
+      v.api_error = true;
       return v;
+   }
 
    string dirStr = (posDir > 0) ? "BUY" : "SELL";
    string oppStr = (oppPatDir != 0) ? oppPatName : "None";
@@ -685,6 +696,7 @@ ApiExitVerdict AQ_AskApiExitDecision(ENUM_AI_API_PROVIDER provider, const string
    {
       if(StringFind(errText, "404") >= 0 && StringCompare(userModel, "auto", false) == 0)
          cachedModel = "";
+      v.api_error    = true;
       v.should_close = false;
       v.status_text  = errText;
       return v;

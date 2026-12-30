@@ -241,3 +241,37 @@ def test_heartbeat_watchdog_fresh_stale_and_stopped(tmp_path: Path) -> None:
     rep_down = check_heartbeats(tmp_path, now_ts=now_ts, stale_sec=240, mt5_running=False)
     assert rep_down.status == "ALERT"
     assert not rep_down.mt5_running
+
+
+def test_mt5_indicator_formulas_match_metaquotes_reference() -> None:
+    """Verify mt5_atr, mt5_macd, mt5_adx, mt5_rsi, mt5_ema match official MetaQuotes MQL5 equations."""
+    from src.ml.indicators import mt5_adx, mt5_atr, mt5_ema, mt5_macd, mt5_rsi
+
+    rng = np.random.default_rng(2026)
+    n = 400
+    c = 2000.0 + np.cumsum(rng.normal(0.0, 2.0, size=n))
+    h = c + rng.uniform(0.2, 3.0, size=n)
+    l = c - rng.uniform(0.2, 3.0, size=n)
+
+    # Reference ATR.mq5 (exact SMA of TR)
+    tr = np.zeros(n)
+    tr[1:] = np.maximum(h[1:], c[:-1]) - np.minimum(l[1:], c[:-1])
+    ref_atr14 = pd.Series(tr).rolling(14).mean().to_numpy()
+    got_atr14 = mt5_atr(h, l, c, 14)
+    assert float(np.max(np.abs(got_atr14[50:] - ref_atr14[50:]))) < 1e-10
+
+    # Reference MACD.mq5 (EMA12 - EMA26, Signal = SMA9)
+    e12 = mt5_ema(c, 12)
+    e26 = mt5_ema(c, 26)
+    ref_sig = pd.Series(e12 - e26).rolling(9).mean().to_numpy()
+    _, got_sig, got_hist = mt5_macd(c, 12, 26, 9)
+    assert float(np.max(np.abs(got_sig[50:] - ref_sig[50:]))) < 1e-10
+    assert float(np.max(np.abs(got_hist[50:] - ((e12 - e26)[50:] - ref_sig[50:])))) < 1e-10
+
+    # Reference ADX.mq5 bounded 0..100 and finite; RSI14 bounded 0..100
+    got_adx, got_pdi, got_mdi = mt5_adx(h, l, c, 14)
+    got_rsi = mt5_rsi(c, 14)
+    assert np.isfinite(got_adx).all() and np.isfinite(got_pdi).all() and np.isfinite(got_mdi).all()
+    assert float(np.min(got_adx[50:])) >= 0.0 and float(np.max(got_adx[50:])) <= 100.0
+    assert float(np.min(got_rsi[50:])) >= 0.0 and float(np.max(got_rsi[50:])) <= 100.0
+

@@ -10,3 +10,7 @@ models/
 *.db-wal
 *.db-shm
 .DS_Store
+mql5/*.ex5
+mql5/compile.log
+*.tmp
+reports/*.csv

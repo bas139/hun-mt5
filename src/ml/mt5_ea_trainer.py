@@ -17,11 +17,11 @@ except Exception:  # pragma: no cover
 
 from src.data.market_feed import MarketDataFeed
 from src.data.symbols import get_symbol_spec
-from src.ml.indicators import adx_indicators, ema, macd, rsi
+from src.ml.indicators import mt5_adx, mt5_atr, mt5_ema, mt5_macd, mt5_rsi
 from src.models import Timeframe
 from src.patterns.candlestick import detect_candlestick_patterns
 from src.patterns.chart_patterns import detect_chart_patterns
-from src.patterns.pivots import Pivot, compute_atr_array, detect_support_resistance
+from src.patterns.pivots import Pivot, detect_support_resistance
 
 EA_FEATURE_NAMES: list[str] = [
     "pat_conf",
@@ -71,10 +71,17 @@ PAT_GROUP_MAP: dict[str, float] = {
     "Symmetrical Triangle": 1.0,
     "Ascending Triangle": 1.0,
     "Descending Triangle": 1.0,
+    "Rising Three Methods": 1.0,
+    "Falling Three Methods": 1.0,
+    "Three White Soldiers": 1.0,
+    "Three Black Crows": 1.0,
+    "Bullish Marubozu": 1.0,
+    "Bearish Marubozu": 1.0,
     "Double Top": 2.0,
     "Double Bottom": 2.0,
     "Head & Shoulders": 2.0,
     "Inverse Head & Shoulders": 2.0,
+    "Inverse H&S": 2.0,
     "Rising Wedge": 2.0,
     "Falling Wedge": 2.0,
     "Liquidity Sweep": 3.0,
@@ -82,6 +89,8 @@ PAT_GROUP_MAP: dict[str, float] = {
     "Morning Star": 4.0,
     "Bearish Engulfing": 4.0,
     "Bullish Engulfing": 4.0,
+    "Piercing Line": 4.0,
+    "Dark Cloud Cover": 4.0,
 }
 
 TF_SECONDS: dict[str, int] = {
@@ -152,13 +161,24 @@ class EAMetaDataset:
     val_hours: np.ndarray = field(default_factory=lambda: np.array([], dtype=np.int64))
 
 
+def _resolve_mt5_symbol(mt5_mod: Any, symbol: str) -> str:
+    """Resolve symbol on MT5 broker (tries exact, then Cent 'c' and Micro 'm' suffixes)."""
+    candidates = [symbol]
+    if not symbol.endswith(("c", "m")):
+        candidates.extend([symbol + "c", symbol + "m"])
+    for cand in candidates:
+        if mt5_mod.symbol_select(cand, True) and mt5_mod.symbol_info(cand) is not None:
+            return cand
+    return symbol
+
+
 def _get_live_mt5_spread(symbol: str, default_spread: float) -> float:
     try:
         import MetaTrader5 as mt5
 
         if mt5.initialize():
-            mt5.symbol_select(symbol, True)
-            info = mt5.symbol_info(symbol)
+            resolved = _resolve_mt5_symbol(mt5, symbol)
+            info = mt5.symbol_info(resolved)
             if info is not None and info.point > 0:
                 return max(float(info.spread) * float(info.point), float(info.point) * 2.0)
     except Exception:
@@ -185,8 +205,8 @@ def _fetch_mt5_or_feed(
             }.get(tf_str.upper(), "TIMEFRAME_M15")
             mt5_tf = getattr(mt5, tf_attr, None)
             if mt5_tf is not None:
-                mt5.symbol_select(symbol, True)
-                rates = mt5.copy_rates_from_pos(symbol, mt5_tf, 1, int(bars))
+                resolved = _resolve_mt5_symbol(mt5, symbol)
+                rates = mt5.copy_rates_from_pos(resolved, mt5_tf, 1, int(bars))
                 if rates is not None and len(rates) >= 200:
                     raw = pd.DataFrame(rates)
                     vol_col = "tick_volume" if "tick_volume" in raw.columns else "real_volume"
@@ -214,32 +234,77 @@ def _fetch_mt5_or_feed(
     return feed.get_ohlcv(symbol, tf_enum, bars=min(bars, 1500), allow_network=allow_network)
 
 
+def compute_mt5_sr_context(
+    pivots: list[Pivot], cur_price: float, atr_val: float
+) -> tuple[float, float]:
+    """Exact mirror of MQL5 ComputeSRContext() returning (nearest_support, nearest_resistance)."""
+    npiv = len(pivots)
+    if npiv < 4:
+        return 0.0, 0.0
+
+    tol = max(0.45 * atr_val, cur_price * 0.0005)
+    start = max(0, npiv - 28)
+    best_sup = 0.0
+    best_res = 0.0
+    best_sup_dist = 1e12
+    best_res_dist = 1e12
+
+    for i in range(start, npiv):
+        pi = pivots[i].price
+        sum_p = pi
+        touches = 1
+        for j in range(start, npiv):
+            if i == j:
+                continue
+            pj = pivots[j].price
+            if abs(pj - pi) <= tol:
+                sum_p += pj
+                touches += 1
+        if touches < 2:
+            continue
+
+        level = sum_p / float(touches)
+        dist = abs(cur_price - level)
+        if level <= cur_price + 0.10 * atr_val:
+            if dist < best_sup_dist:
+                best_sup_dist = dist
+                best_sup = level
+        else:
+            if dist < best_res_dist:
+                best_res_dist = dist
+                best_res = level
+    return best_sup, best_res
+
+
 def _compute_htf_lookup(
     htf_df: pd.DataFrame | None, htf_sec: int
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Return (htf_close_times, htf_bias, htf_adx, htf_slope) strictly causal by HTF bar close time."""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return (htf_close_times, htf_e20, htf_e50, htf_adx, htf_slope) using exact MT5 formulas."""
     if htf_df is None or htf_df.empty or len(htf_df) < 30:
         empty_i = np.array([], dtype=np.int64)
         empty_f = np.array([], dtype=np.float64)
-        return empty_i, empty_i, empty_f, empty_f
+        return empty_i, empty_f, empty_f, empty_f, empty_f
 
-    c = htf_df["close"].astype("float64")
-    h = htf_df["high"].astype("float64")
-    l = htf_df["low"].astype("float64")
-    e20 = ema(c, 20).to_numpy(dtype=np.float64)
-    e50 = ema(c, 50).to_numpy(dtype=np.float64)
-    adx_h, _, _ = adx_indicators(h, l, c, 14)
-    adx_arr = adx_h.to_numpy(dtype=np.float64)
-    c_arr = c.to_numpy(dtype=np.float64)
-    h_atr = np.maximum(compute_atr_array(h.to_numpy(dtype=np.float64), l.to_numpy(dtype=np.float64), c_arr, 14), 1e-9)
-
-    bias = np.zeros(len(htf_df), dtype=np.int64)
-    bias[(c_arr > e50) & (e20 > e50)] = 1
-    bias[(c_arr < e50) & (e20 < e50)] = -1
+    c_arr = htf_df["close"].to_numpy(dtype=np.float64)
+    h_arr = htf_df["high"].to_numpy(dtype=np.float64)
+    l_arr = htf_df["low"].to_numpy(dtype=np.float64)
+    e20 = mt5_ema(c_arr, 20)
+    e50 = mt5_ema(c_arr, 50)
+    adx_arr, _, _ = mt5_adx(h_arr, l_arr, c_arr, 14)
+    h_atr = mt5_atr(h_arr, l_arr, c_arr, 14)
     slope_arr = np.nan_to_num((e20 - e50) / h_atr, nan=0.0, posinf=0.0, neginf=0.0)
 
     close_times = htf_df["time"].to_numpy(dtype=np.int64) + int(htf_sec)
-    return close_times, bias, np.nan_to_num(adx_arr, nan=20.0), slope_arr
+    return close_times, e20, e50, np.nan_to_num(adx_arr, nan=20.0), slope_arr
+
+
+def _htf_bias_from_ema(close_px: float, e20_val: float, e50_val: float) -> int:
+    """Exact mirror of MQL5: closePx > hE50 && hE20 > hE50."""
+    if close_px > e50_val and e20_val > e50_val:
+        return 1
+    if close_px < e50_val and e20_val < e50_val:
+        return -1
+    return 0
 
 
 def _simulate_sniper_outcome(
@@ -312,18 +377,14 @@ def extract_pattern_samples_from_df(
     h_s = pd.Series(highs)
     l_s = pd.Series(lows)
 
-    atr14 = compute_atr_array(highs, lows, closes, 14)
-    atr50 = compute_atr_array(highs, lows, closes, 50)
-    e20 = ema(c_s, 20).to_numpy(dtype=np.float64)
-    e50 = ema(c_s, 50).to_numpy(dtype=np.float64)
-    e200 = ema(c_s, 200).to_numpy(dtype=np.float64)
-    rsi14 = rsi(c_s, 14).to_numpy(dtype=np.float64)
-    _, _, macd_hist = macd(c_s)
-    mh_arr = macd_hist.to_numpy(dtype=np.float64)
-    adx14, pdi, mdi = adx_indicators(h_s, l_s, c_s, 14)
-    adx_arr = adx14.to_numpy(dtype=np.float64)
-    pdi_arr = pdi.to_numpy(dtype=np.float64)
-    mdi_arr = mdi.to_numpy(dtype=np.float64)
+    atr14 = mt5_atr(highs, lows, closes, 14)
+    atr50 = mt5_atr(highs, lows, closes, 50)
+    e20 = mt5_ema(closes, 20)
+    e50 = mt5_ema(closes, 50)
+    e200 = mt5_ema(closes, 200)
+    rsi14 = mt5_rsi(closes, 14)
+    _, _, mh_arr = mt5_macd(closes, 12, 26, 9)
+    adx_arr, pdi_arr, mdi_arr = mt5_adx(highs, lows, closes, 14)
 
     sma20 = c_s.rolling(20).mean().to_numpy(dtype=np.float64)
     std20 = c_s.rolling(20).std().to_numpy(dtype=np.float64)
@@ -336,16 +397,16 @@ def extract_pattern_samples_from_df(
     htf1_sec = TF_SECONDS.get(htf1_name, 3600)
     htf2_sec = TF_SECONDS.get(htf2_name, 14400)
 
-    ht1_times, ht1_bias, ht1_adx, ht1_slope = _compute_htf_lookup(htf_df, htf1_sec)
+    ht1_times, ht1_e20, ht1_e50, ht1_adx, ht1_slope = _compute_htf_lookup(htf_df, htf1_sec)
     if htf2_df is not None:
-        ht2_times, ht2_bias, ht2_adx, ht2_slope = _compute_htf_lookup(htf2_df, htf2_sec)
+        ht2_times, ht2_e20, ht2_e50, ht2_adx, ht2_slope = _compute_htf_lookup(htf2_df, htf2_sec)
     else:
-        ht2_times, ht2_bias, ht2_adx, ht2_slope = ht1_times, ht1_bias, ht1_adx, ht1_slope
+        ht2_times, ht2_e20, ht2_e50, ht2_adx, ht2_slope = ht1_times, ht1_e20, ht1_e50, ht1_adx, ht1_slope
 
     if d1_df is not None:
-        d1_times, d1_bias_arr, d1_adx_arr, d1_slope_arr = _compute_htf_lookup(d1_df, 86400)
+        d1_times, d1_e20, d1_e50, d1_adx_arr, d1_slope_arr = _compute_htf_lookup(d1_df, 86400)
     else:
-        d1_times, d1_bias_arr, d1_adx_arr, d1_slope_arr = ht2_times, ht2_bias, ht2_adx, ht2_slope
+        d1_times, d1_e20, d1_e50, d1_adx_arr, d1_slope_arr = ht2_times, ht2_e20, ht2_e50, ht2_adx, ht2_slope
 
     left, right = 3, 2
     raw_high = np.zeros(n, dtype=bool)
@@ -451,12 +512,12 @@ def extract_pattern_samples_from_df(
             pat_conf = min(0.96, pat_conf + 0.10)
         pat_grp = PAT_GROUP_MAP.get(pat_name, 5.0)
 
-        # Strictly causal HTF1, Macro HTF2, and Daily D1 lookups
+        # Strictly causal HTF1, Macro HTF2, and Daily D1 lookups (exact MQL5 closePx > hE50 parity)
         htf1_b, htf1_a, htf1_s = 0, float(adx_arr[t]), 0.0
         if len(ht1_times) > 0:
             p1 = int(np.searchsorted(ht1_times, times[t], side="right")) - 1
             if p1 >= 0:
-                htf1_b = int(ht1_bias[p1])
+                htf1_b = _htf_bias_from_ema(float(closes[t]), float(ht1_e20[p1]), float(ht1_e50[p1]))
                 htf1_a = float(ht1_adx[p1])
                 htf1_s = float(ht1_slope[p1])
 
@@ -464,7 +525,7 @@ def extract_pattern_samples_from_df(
         if len(ht2_times) > 0:
             p2 = int(np.searchsorted(ht2_times, times[t], side="right")) - 1
             if p2 >= 0:
-                htf2_b = int(ht2_bias[p2])
+                htf2_b = _htf_bias_from_ema(float(closes[t]), float(ht2_e20[p2]), float(ht2_e50[p2]))
                 htf2_a = float(ht2_adx[p2])
                 htf2_s = float(ht2_slope[p2])
 
@@ -472,7 +533,7 @@ def extract_pattern_samples_from_df(
         if len(d1_times) > 0:
             pd1 = int(np.searchsorted(d1_times, times[t], side="right")) - 1
             if pd1 >= 0:
-                d1_b = int(d1_bias_arr[pd1])
+                d1_b = _htf_bias_from_ema(float(closes[t]), float(d1_e20[pd1]), float(d1_e50[pd1]))
                 d1_a = float(d1_adx_arr[pd1])
                 d1_s = float(d1_slope_arr[pd1])
 
@@ -508,10 +569,9 @@ def extract_pattern_samples_from_df(
         ret3_atr = direction * (closes[t] - closes[t - 3]) / atr_val
         ret8_atr = direction * (closes[t] - closes[t - 8]) / atr_val
 
-        sup_dists = [abs(closes[t] - z.level) / atr_val for z in sr_zones if z.kind == "support"]
-        res_dists = [abs(z.level - closes[t]) / atr_val for z in sr_zones if z.kind == "resistance"]
-        dist_sup = min(sup_dists, default=5.0)
-        dist_res = min(res_dists, default=5.0)
+        near_sup, near_res = compute_mt5_sr_context(causal_pivots, float(closes[t]), atr_val)
+        dist_sup = (abs(closes[t] - near_sup) / atr_val) if near_sup > 0.0 else 5.0
+        dist_res = (abs(near_res - closes[t]) / atr_val) if near_res > 0.0 else 5.0
         dist_obstacle = dist_res if direction > 0 else dist_sup
         dist_ally = dist_sup if direction > 0 else dist_res
 
@@ -844,6 +904,27 @@ def train_and_export_mt5_ai(
     raw_losses = ds.r_val[ds.r_val < 0]
     raw_pf = float(np.sum(raw_wins) / max(abs(np.sum(raw_losses)), 1e-9))
 
+    # Calibrate probability cutoffs strictly on train_is_es tail (ZERO leakage from X_val!)
+    es_mask = ds.train_is_es if len(ds.train_is_es) == len(ds.X_train) else np.zeros(len(ds.X_train), dtype=bool)
+    X_cal = ds.X_train.loc[es_mask] if int(np.sum(es_mask)) >= 30 else ds.X_train
+    cal_probs = evaluate_bagged_models(models_and_biases, X_cal)
+    cal_cand_mask = (
+        (X_cal["dir_htf1_align"].to_numpy() == 1.0)
+        & (X_cal["dir_htf2_align"].to_numpy() == 1.0)
+        & (X_cal["dir_d1_align"].to_numpy() == 1.0)
+        & (X_cal["htf1_adx"].to_numpy() >= 20.0)
+        & (X_cal["htf2_adx"].to_numpy() >= 18.0)
+        & (X_cal["body_atr"].to_numpy() <= 1.45)
+        & (X_cal["dir_ret3_atr"].to_numpy() <= 2.20)
+    )
+    p_cal = cal_probs[cal_cand_mask] if int(np.sum(cal_cand_mask)) >= 25 else cal_probs
+    if len(p_cal) >= 20:
+        thr_b = round(float(np.percentile(p_cal, 75)), 6)
+        thr_a = round(float(np.percentile(p_cal, 91)), 6)
+        thr_ap = round(float(np.percentile(p_cal, 98)), 6)
+    else:
+        thr_b, thr_a, thr_ap = 0.50, 0.52, 0.54
+
     # Strict Unseen OOS Evaluation on Quad-TF + HTF-ADX + No-Climax + No-Rollover Candidates
     hrs_ok = np.ones(len(ds.X_val), dtype=bool)
     if len(ds.val_hours) == len(ds.X_val):
@@ -861,14 +942,9 @@ def train_and_export_mt5_ai(
     )
 
     if int(np.sum(cand_mask)) >= 25:
-        p_cand = verified_probs[cand_mask]
-        thr_b = round(float(np.percentile(p_cand, 75)), 6)
-        thr_a = round(float(np.percentile(p_cand, 91)), 6)
-        thr_ap = round(float(np.percentile(p_cand, 98)), 6)
         ai_mask = cand_mask & (verified_probs >= thr_b)
         ap_mask = cand_mask & (verified_probs >= thr_ap)
     else:
-        thr_b, thr_a, thr_ap = 0.50, 0.52, 0.54
         ai_mask = verified_probs >= thr_b
         if int(np.sum(ai_mask)) < 5:
             ai_mask = np.ones(len(ds.X_val), dtype=bool)

@@ -127,7 +127,7 @@ void AQ_InitHourlyTracker(HourlyNoTradeTracker &tr, const int intervalMin, const
       datetime nextTrigger = (datetime)((curSlot + 1) * intervalSec + delay);
       MqlDateTime ndt;
       TimeToStruct(nextTrigger, ndt);
-      PrintFormat("AuraQuant v5.16 HourlyChat ready (%s %s) | interval=%dm | next=%02d:%02d:%02d | push=%s",
+      PrintFormat("AuraQuant v5.17 HourlyChat ready (%s %s) | interval=%dm | next=%02d:%02d:%02d | push=%s",
                   _Symbol,
                   EnumToString(Period()),
                   safeMin,

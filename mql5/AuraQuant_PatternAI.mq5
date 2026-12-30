@@ -1,10 +1,10 @@
 //+------------------------------------------------------------------+
 //|                                       AuraQuant_PatternAI.mq5    |
-//| v5.16 Price Action + Drift Guard + Crash Recovery + A/B Exit Lab |
+//| v5.17 Hard-Reject Lot + Cost-BE + Portfolio Risk + API Breaker   |
 //| MT5 LightGBM + Strict PA + Gemini Critic + Heartbeat Watchdog    |
 //+------------------------------------------------------------------+
 #property copyright "AuraQuant MT5"
-#property version   "5.16"
+#property version   "5.17"
 #property strict
 
 #include <Trade\Trade.mqh>
@@ -14,6 +14,7 @@
 #include "AuraQuant_HourlyChat.mqh"
 #include "AuraQuant_PriceAction.mqh"
 #include "AuraQuant_Reliability.mqh"
+#include "AuraQuant_RiskManager.mqh"
 
 //--- Input Parameters
 input group "=== คุมขาดทุนต่ำพิเศษ (5-Layer Low-Loss Protection) ==="
@@ -22,6 +23,9 @@ input bool   InpAutoDecideEntries     = true;  // ให้ AI เลือก�
 input int    InpMaxPositionsPerSymbol = 0;     // เพดานไม้สูงสุดต่อ 1 คู่เงิน (0 = ไม่จำกัด)
 input int    InpMaxTotalPortfolioPos  = 0;     // เพดานรวมทั้งพอร์ต (0 = ไม่จำกัด)
 input double InpMaxLotSize            = 0.50;  // Lot สูงสุดต่อ 1 ไม้ (กันขาดทุนก้อนใหญ่)
+input double InpMaxRiskOvershootMult  = 1.25;  // ยกเลิกไม้ทันทีหาก MinLot ดัน Risk จริงเกิน N เท่า (0=ปิด)
+input double InpMaxPortfolioOpenRiskPct = 2.00;// เพดาน Risk รวมทั้งพอร์ตของไม้ที่ยังไม่กันทุน (%)
+input int    InpMaxSameCurrencyDir    = 2;     // จำกัดไม้ที่ยังไม่กันทุนทิศทางสกุลเงินเดียวกัน (0=ปิด)
 input double InpMaxDailyLossPct       = 1.50;  // หยุดเทรดทันทีเมื่อขาดทุนรายวันถึง (%)
 input double InpMaxDrawdownPct        = 5.00;  // หยุดเทรดทันทีเมื่อ Drawdown รวมถึง (%)
 input double InpMaxSpreadAtrRatio     = 0.25;  // กรอง Spread ไม่เกินสัดส่วน ATR
@@ -51,13 +55,13 @@ input bool   InpUsePriceActionZones   = true;  // กรองตำแหน่
 
 enum ENUM_EXIT_MGMT_MODE
 {
-   EXIT_MODE_5STEP_LOCK = 0, // 5-Step Profit-Trap Ladder + AI Exit (ค่าเริ่มต้น)
-   EXIT_MODE_SIMPLE_BE  = 1, // Simple BE ที่ 1.0R (+0.05R) แล้วปล่อยวิ่ง
+   EXIT_MODE_5STEP_LOCK = 0, // 5-Step Profit-Trap Ladder + AI Exit
+   EXIT_MODE_SIMPLE_BE  = 1, // Simple BE ที่ 1.0R (+0.05R) แล้วปล่อยวิ่ง (ค่าเริ่มต้นจากผล A/B)
    EXIT_MODE_BASELINE   = 2  // Baseline: SL/TP คงที่ ไม่เลื่อน SL ไม่ปิดก่อน
 };
 
 input group "=== จุดตัดขาดทุนแบบหายใจได้และเก็บกำไรแม่นยำ (Sniper SL/TP & Shields) ==="
-input ENUM_EXIT_MGMT_MODE InpExitMgmtMode = EXIT_MODE_5STEP_LOCK; // โหมดจัดการ SL/TP (ใช้ A/B Test ใน Tester ได้)
+input ENUM_EXIT_MGMT_MODE InpExitMgmtMode = EXIT_MODE_SIMPLE_BE; // โหมดจัดการ SL/TP (ใช้ A/B Test ใน Tester ได้)
 input double InpMinRR                 = 1.50;  // Risk : Reward ขั้นต่ำ (Senior Price Action >= 1:1.5)
 input double InpMinSlAtr              = 1.15;  // ระยะ SL ขั้นต่ำ (x ATR — กันไส้สะบัด)
 input double InpSlAtrMult             = 1.35;  // ระยะ SL มาตรฐาน (x ATR)
@@ -86,6 +90,8 @@ input int    InpApiTimeoutMs         = 4500;   // เวลารอ API สู�
 input int    InpApiMinCooldownSec    = 8;      // ระยะห่างขั้นต่ำระหว่างการเรียก API (วินาที)
 input int    InpMaxApiLatencyMs      = 5000;   // ยกเลิกออเดอร์ทันทีหาก API ตอบช้าเกิน (มิลลิวินาที)
 input double InpMaxDriftSlPct        = 20.0;   // ยกเลิกหากราคาวิ่งหนีหลังรอ API เกิน (% ของระยะ SL)
+input int    InpApiCbFailLimit       = 3;      // พักเรียก API อัตโนมัติหลัง error/timeout ติดกันกี่ครั้ง
+input int    InpApiCbCooldownMin     = 20;     // ระยะเวลาพัก API Circuit Breaker (นาที)
 input bool   InpLogGeminiAB          = true;   // บันทึกผล Gemini APPROVE/REJECT ลง CSV เพื่อทำ A/B Test
 
 enum ENUM_HUD_MODE
@@ -100,6 +106,10 @@ input bool InpUseNewsFilter         = true;  // กรองข่าวแร�
 input int  InpNewsBlockBeforeMin    = 30;    // ห้ามเปิดไม้ใหม่ก่อนข่าวแรง (High Impact) กี่นาที
 input int  InpNewsBlockAfterMin     = 20;    // รอตลาดนิ่งหลังข่าวแรงออกแล้วกี่นาที
 input bool InpNewsProtectOpenPos    = true;  // เลื่อน SL กันทุนอัตโนมัติก่อนข่าวแรง 10 นาที (เมื่อบวก >= 0.40R)
+input bool InpUseWeekendGapGuard    = true;  // บล็อกไม้ใหม่และปิดไม้ค้างก่อนตลาดปิดวันศุกร์ (กัน Gap จันทร์)
+input int  InpFridayBlockHourSrv    = 19;    // หยุดเปิดไม้ใหม่วันศุกร์ตั้งแต่กี่โมง (เวลา UTC ผ่าน TimeGMT, 19:00)
+input int  InpFridayCloseHourSrv    = 20;    // ปิดไม้ค้างทั้งหมดวันศุกร์เวลา (ชั่วโมง UTC ผ่าน TimeGMT, 20:45)
+input int  InpFridayCloseMinSrv     = 45;    // ปิดไม้ค้างทั้งหมดวันศุกร์เวลา (นาที UTC, 0-59)
 
 input group "=== ความปลอดภัยและการแสดงผลกราฟ (Safety & Chart) ==="
 input bool          InpAllowLiveAccount = false; // อนุญาตเทรดบัญชีจริง (Live) — ปิดไว้สำหรับ Demo
@@ -162,10 +172,11 @@ struct TranchePlan
 
 struct PosPeak
 {
-   ulong  ticket;
-   double max_r;
-   double saved_max_r;
-   double init_risk;
+   ulong    ticket;
+   double   max_r;
+   double   saved_max_r;
+   double   init_risk;
+   datetime last_sl_fail_ts;
 };
 
 //--- Globals
@@ -221,6 +232,7 @@ string   g_lastApiStatus     = "รอเชื่อม API (อ่านจา
 bool     g_hudCollapsed      = false;
 NewsSnapshot         g_news;
 HourlyNoTradeTracker g_hourlyChat;
+ApiCircuitBreaker    g_apiCb;
 
 //+------------------------------------------------------------------+
 //| Higher Timeframe Helper                                          |
@@ -464,8 +476,7 @@ void UpdateEquityTrackers()
 
 double GetDailyPnlPct()
 {
-   if(g_dayStartEquity <= 0.0) return 0.0;
-   return ((AccountInfoDouble(ACCOUNT_EQUITY) - g_dayStartEquity) / g_dayStartEquity) * 100.0;
+   return AQ_ComputeRealDailyPnlPct(InpMagicNumber, g_dayStartEquity);
 }
 
 double GetDrawdownPct()
@@ -1031,30 +1042,6 @@ TranchePlan BuildTranchePlan(double aiScore, double mlProb, int remainingSlots, 
    return plan;
 }
 
-double QuantizeLotForRisk(double riskPct, double entryPrice, double slPrice)
-{
-   double stopDist = MathAbs(entryPrice - slPrice);
-   double tickSize = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
-   double tickValue = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_VALUE);
-   double equity = AccountInfoDouble(ACCOUNT_EQUITY);
-
-   if(stopDist <= 0.0 || tickSize <= 0.0 || tickValue <= 0.0 || equity <= 0.0)
-      return SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
-
-   double riskAmount = equity * (riskPct / 100.0);
-   double ticks = stopDist / tickSize;
-   double lossPerLot = MathMax(ticks * tickValue, 1e-9);
-   double rawLot = riskAmount / lossPerLot;
-
-   double step = MathMax(SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP), 0.01);
-   double minLot = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
-   double maxLot = MathMin(SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX), InpMaxLotSize);
-
-   double q = MathFloor((rawLot / step) + 1e-9) * step;
-   q = MathMax(minLot, MathMin(maxLot, q));
-   return NormalizeDouble(q, 2);
-}
-
 //+------------------------------------------------------------------+
 //| Peak-Profit & True Initial-Risk Tracker                          |
 //+------------------------------------------------------------------+
@@ -1072,10 +1059,11 @@ int GetOrInitPeakIdx(ulong ticket, double fallbackRisk)
    double initMaxR = loaded ? savedMaxR : 0.0;
 
    ArrayResize(g_peaks, sz + 1);
-   g_peaks[sz].ticket      = ticket;
-   g_peaks[sz].max_r       = initMaxR;
-   g_peaks[sz].saved_max_r = initMaxR;
-   g_peaks[sz].init_risk   = initRisk;
+   g_peaks[sz].ticket          = ticket;
+   g_peaks[sz].max_r           = initMaxR;
+   g_peaks[sz].saved_max_r     = initMaxR;
+   g_peaks[sz].init_risk       = initRisk;
+   g_peaks[sz].last_sl_fail_ts = 0;
    if(!loaded)
       AQ_SaveTicketPeak(ticket, initRisk, initMaxR);
    return sz;
@@ -1088,9 +1076,10 @@ void RegisterOpenedTicketRisk(ulong orderTicket, double initRisk)
    if(!PositionSelectByTicket(orderTicket))
       return;
    int idx = GetOrInitPeakIdx(orderTicket, initRisk);
-   g_peaks[idx].init_risk   = MathMax(initRisk, 10.0 * _Point);
-   g_peaks[idx].max_r       = 0.0;
-   g_peaks[idx].saved_max_r = 0.0;
+   g_peaks[idx].init_risk       = MathMax(initRisk, 10.0 * _Point);
+   g_peaks[idx].max_r           = 0.0;
+   g_peaks[idx].saved_max_r     = 0.0;
+   g_peaks[idx].last_sl_fail_ts = 0;
    AQ_SaveTicketPeak(orderTicket, g_peaks[idx].init_risk, 0.0);
 }
 
@@ -1127,17 +1116,18 @@ void RecoverOpenPositionsOnInit()
 
       int sz = ArraySize(g_peaks);
       ArrayResize(g_peaks, sz + 1);
-      g_peaks[sz].ticket      = ticket;
-      g_peaks[sz].init_risk   = MathMax(initRisk, 10.0 * _Point);
-      g_peaks[sz].max_r       = finalMaxR;
-      g_peaks[sz].saved_max_r = finalMaxR;
+      g_peaks[sz].ticket          = ticket;
+      g_peaks[sz].init_risk       = MathMax(initRisk, 10.0 * _Point);
+      g_peaks[sz].max_r           = finalMaxR;
+      g_peaks[sz].saved_max_r     = finalMaxR;
+      g_peaks[sz].last_sl_fail_ts = 0;
       AQ_SaveTicketPeak(ticket, g_peaks[sz].init_risk, finalMaxR);
       recoveredCnt++;
    }
 
    if(recoveredCnt > 0 || g_consecutiveLosses > 0)
    {
-      PrintFormat("AuraQuant v5.16 CrashRecovery [%s %s]: positions=%d | lossStreak=%d | dayStartEq=%.2f | peakEq=%.2f",
+      PrintFormat("AuraQuant v5.17 CrashRecovery [%s %s]: positions=%d | lossStreak=%d | dayStartEq=%.2f | peakEq=%.2f",
                   _Symbol, FormatTfName(Period()), recoveredCnt, g_consecutiveLosses, g_dayStartEquity, g_peakEquity);
    }
 }
@@ -1191,6 +1181,8 @@ void ManageOpenPositions(double atrVal)
       double openPx = PositionGetDouble(POSITION_PRICE_OPEN);
       double curSl  = PositionGetDouble(POSITION_SL);
       double curTp  = PositionGetDouble(POSITION_TP);
+      double vol    = PositionGetDouble(POSITION_VOLUME);
+      double swapV  = PositionGetDouble(POSITION_SWAP);
       double profit = PositionGetDouble(POSITION_PROFIT);
       datetime openTime = (datetime)PositionGetInteger(POSITION_TIME);
 
@@ -1212,25 +1204,34 @@ void ManageOpenPositions(double atrVal)
       }
       double maxR = g_peaks[pIdx].max_r;
 
+      // Friday Pre-Close Flatten: prevent holding FX/Gold across weekend into Monday open gap
+      if(AQ_IsWeekendForceCloseTime(InpUseWeekendGapGuard, InpFridayCloseHourSrv, InpFridayCloseMinSrv))
+      {
+         ClosePositionWithNote(ticket, "ปิดไม้ก่อนตลาดปิดวันศุกร์ (กัน Gap)", profit);
+         continue;
+      }
+
       // A/B Exit Mode 2: Pure Baseline (fixed initial SL/TP, no SL movement or early closes)
       if(InpExitMgmtMode == EXIT_MODE_BASELINE)
          continue;
 
-      // A/B Exit Mode 1: Simple Breakeven at 1.0R (+0.05R to cover commission/swap), then let run
+      // A/B Exit Mode 1: Cost-Adjusted Simple Breakeven at 1.0R (+Commission/Swap or +0.05R), then let run
       if(InpExitMgmtMode == EXIT_MODE_SIMPLE_BE)
       {
          if(curSl > 0.0 && rNow >= 1.00)
          {
             bool   isBuyBe    = (pType == POSITION_TYPE_BUY);
             double dirBe      = isBuyBe ? 1.0 : -1.0;
-            double exitPxBe   = isBuyBe ? bid : ask;
-            double minBufBe   = MathMax(((double)SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL) + 3.0) * _Point, 5.0 * _Point);
-            double slLimitBe  = NormalizeDouble(exitPxBe - dirBe * minBufBe, _Digits);
-            double beSl       = NormalizeDouble(openPx + dirBe * MathMax(3.0 * _Point, 0.05 * trueRisk), _Digits);
-            bool   tighterBe  = isBuyBe ? (beSl > curSl + 2.0 * _Point && beSl <= slLimitBe)
-                                        : (beSl < curSl - 2.0 * _Point && beSl >= slLimitBe);
-            if(tighterBe)
-               g_trade.PositionModify(ticket, beSl, curTp);
+            double costOffBe  = AQ_ComputePositionCostOffsetPrice(ticket, _Symbol, vol, swapV);
+            double beSl       = NormalizeDouble(openPx + dirBe * MathMax(costOffBe, 0.05 * trueRisk), _Digits);
+            bool   needsBeMod = isBuyBe ? (beSl > curSl + 2.0 * _Point) : (beSl < curSl - 2.0 * _Point);
+            if(needsBeMod && (g_peaks[pIdx].last_sl_fail_ts == 0 || (TimeCurrent() - g_peaks[pIdx].last_sl_fail_ts) >= 5))
+            {
+               if(AQ_SafeModifyPositionSL(g_trade, ticket, _Symbol, pType, beSl, curSl, curTp, 2))
+                  g_peaks[pIdx].last_sl_fail_ts = 0;
+               else
+                  g_peaks[pIdx].last_sl_fail_ts = TimeCurrent();
+            }
          }
          continue;
       }
@@ -1272,14 +1273,15 @@ void ManageOpenPositions(double atrVal)
       double halfRiskTrig = InpUseProfitTrapLadder ? MathMin(InpHalfRiskR, 0.55) : InpHalfRiskR;
       double beTrig       = InpUseProfitTrapLadder ? MathMin(InpBreakevenR, 0.75) : InpBreakevenR;
       bool   preNewsTrig  = (InpUseNewsFilter && InpNewsProtectOpenPos && g_news.pre_news_protect && rNow >= 0.40);
+      double costOffPx    = (preNewsTrig || rNow >= beTrig) ? AQ_ComputePositionCostOffsetPrice(ticket, _Symbol, vol, swapV) : (3.0 * _Point);
 
       double bestSl = curSl;
       double cands[6];
-      cands[0] = preNewsTrig ? NormalizeDouble(openPx + dir * 3.0 * _Point, _Digits) : 0.0;
+      cands[0] = preNewsTrig ? NormalizeDouble(openPx + dir * costOffPx, _Digits) : 0.0;
       cands[1] = (rNow >= halfRiskTrig)
                  ? NormalizeDouble(openPx - dir * (InpUseProfitTrapLadder ? 0.45 : 0.50) * trueRisk, _Digits) : 0.0;
       cands[2] = (rNow >= beTrig)
-                 ? NormalizeDouble(openPx + dir * (InpUseProfitTrapLadder ? MathMax(3.0 * _Point, 0.08 * trueRisk) : 3.0 * _Point), _Digits) : 0.0;
+                 ? NormalizeDouble(openPx + dir * (InpUseProfitTrapLadder ? MathMax(costOffPx, 0.08 * trueRisk) : costOffPx), _Digits) : 0.0;
       cands[3] = (InpUseProfitTrapLadder && rNow >= 0.90)
                  ? NormalizeDouble(openPx + dir * 0.50 * trueRisk, _Digits) : 0.0;
       cands[4] = (InpUseProfitTrapLadder && (rNow >= 1.05 || (tpDist > 0.0 && curMove >= 0.85 * tpDist && rNow >= 0.75)))
@@ -1297,7 +1299,15 @@ void ManageOpenPositions(double atrVal)
             bestSl = cand;
       }
       if((isBuy && bestSl > curSl + 2.0 * _Point) || (!isBuy && bestSl < curSl - 2.0 * _Point))
-         g_trade.PositionModify(ticket, bestSl, curTp);
+      {
+         if(g_peaks[pIdx].last_sl_fail_ts == 0 || (TimeCurrent() - g_peaks[pIdx].last_sl_fail_ts) >= 5)
+         {
+            if(AQ_SafeModifyPositionSL(g_trade, ticket, _Symbol, pType, bestSl, curSl, curTp, 2))
+               g_peaks[pIdx].last_sl_fail_ts = 0;
+            else
+               g_peaks[pIdx].last_sl_fail_ts = TimeCurrent();
+         }
+      }
    }
 }
 
@@ -1456,14 +1466,14 @@ void UpdateChartHUD()
    string shortApi = FormatShortApiStatus(g_lastApiStatus);
    if(g_hudCollapsed)
    {
-      string c0 = StringSubstr(StringFormat("v5.16 %s %s | %s | ไม้ %s",
+      string c0 = StringSubstr(StringFormat("v5.17 %s %s | %s | ไม้ %s",
                                _Symbol, FormatTfName(Period()), FormatNextCandleCountdown(), posStr), 0, 32);
       SetHudRow("AQ_HUD_L0", textX, boxY + (int)MathRound(6.0 * dpi), c0, C'243,244,246', 9);
       DeleteHudRowsFrom(1);
    }
    else if(isCompact)
    {
-      string k0 = StringSubstr(StringFormat("v5.16 %s %s | %s | ไม้ %s",
+      string k0 = StringSubstr(StringFormat("v5.17 %s %s | %s | ไม้ %s",
                                _Symbol, FormatTfName(Period()), FormatNextCandleCountdown(), posStr), 0, 38);
       string k1 = StringSubstr(StringFormat("%s | %s | ML %.1f%%",
                                algoOk ? "ON" : "OFF!", g_lastHtfDesc, g_lastMlWinProb * 100.0), 0, 42);
@@ -1480,7 +1490,7 @@ void UpdateChartHUD()
    }
    else
    {
-      string l0 = StringSubstr(StringFormat("AuraQuant v5.16 | %s %s | %s",
+      string l0 = StringSubstr(StringFormat("AuraQuant v5.17 | %s %s | %s",
                                _Symbol, FormatTfName(Period()), FormatNextCandleCountdown()), 0, 42);
       string l1 = StringSubstr(StringFormat("%s #%I64d | Eq $%.2f | Risk %.2f%%(x%.1f)",
                                isDemo ? "DEMO" : "LIVE",
@@ -1575,6 +1585,7 @@ int OnInit()
 
    g_lastBarTime = 0;
    g_lastHeartbeatTs = 0;
+   AQ_ApiCbInit(g_apiCb);
    AQ_InitNewsSnapshot(g_news);
    AQ_RefreshNewsSnapshot(g_news, _Symbol, InpUseNewsFilter, InpNewsBlockBeforeMin, InpNewsBlockAfterMin, 10, 60);
    AQ_InitHourlyTracker(g_hourlyChat, InpHourlyNoTradeMin, InpHourlyNoTradeChat);
@@ -1586,7 +1597,7 @@ int OnInit()
    {
       bool initAlgoOk = (TerminalInfoInteger(TERMINAL_TRADE_ALLOWED) != 0 && MQLInfoInteger(MQL_TRADE_ALLOWED) != 0);
       AQ_WriteHeartbeat(AccountInfoInteger(ACCOUNT_LOGIN), _Symbol, FormatTfName(Period()),
-                        CountOpenBotPositions(_Symbol), initAlgoOk, "5.16", g_lastHeartbeatTs, true);
+                        CountOpenBotPositions(_Symbol), initAlgoOk, "5.17", g_lastHeartbeatTs, true);
    }
    EventSetTimer(1);
    OnTick();
@@ -1613,7 +1624,7 @@ void OnTimer()
    if(InpEnableHeartbeat)
    {
       AQ_WriteHeartbeat(AccountInfoInteger(ACCOUNT_LOGIN), _Symbol, FormatTfName(Period()),
-                        symPosNow, algoOkNow, "5.16", g_lastHeartbeatTs, false);
+                        symPosNow, algoOkNow, "5.17", g_lastHeartbeatTs, false);
    }
    UpdateChartHUD();
 }
@@ -1983,8 +1994,10 @@ void EvaluateAIExitsOnClosedBar(const MqlRates &rates[], int lastIdx, const MqlR
          }
       }
 
-      // 4. External LLM API Autonomous Exit Gate
-      if(canUseApi && (curR >= 0.85 || (heldBars >= InpMinBarsBeforeAiCut && curR <= -0.25) || oppChart || (oppCandle && (curR >= 0.65 || curR <= -0.25)) || (InpUseNewsFilter && g_news.pre_news_protect && curR >= 0.35)))
+      // 4. External LLM API Autonomous Exit Gate (with Circuit Breaker)
+      int exitCbRem = 0;
+      bool exitCbOpen = AQ_ApiCbIsOpen(g_apiCb, AccountInfoInteger(ACCOUNT_LOGIN), TimeCurrent(), exitCbRem);
+      if(canUseApi && !exitCbOpen && (curR >= 0.85 || (heldBars >= InpMinBarsBeforeAiCut && curR <= -0.25) || oppChart || (oppCandle && (curR >= 0.65 || curR <= -0.25)) || (InpUseNewsFilter && g_news.pre_news_protect && curR >= 0.35)))
       {
          int dirIdx = (posDir > 0) ? 1 : 0;
          if(apiExitDecisionByDir[dirIdx] == 0 && (TimeCurrent() - g_lastApiCallTime) >= InpApiMinCooldownSec)
@@ -1997,6 +2010,7 @@ void EvaluateAIExitsOnClosedBar(const MqlRates &rates[], int lastIdx, const MqlR
             double distResAtr = (sr.nearest_resistance > 0.0) ? ((sr.nearest_resistance - lastBar.close) / MathMax(atrVal, 1e-9)) : 5.0;
             double distSupAtr = (sr.nearest_support > 0.0) ? ((lastBar.close - sr.nearest_support) / MathMax(atrVal, 1e-9)) : 5.0;
 
+            AQ_ApiStaggerJitter(AccountInfoInteger(ACCOUNT_LOGIN), _Symbol, 2);
             ApiExitVerdict exitV = AQ_AskApiExitDecision(InpApiProvider, g_effectiveApiKey, g_resolvedApiModel, InpApiModel,
                                                          InpApiTimeoutMs, _Symbol, FormatTfName(Period()),
                                                          posDir, curR, g_peaks[pIdx].max_r, heldBars,
@@ -2006,14 +2020,23 @@ void EvaluateAIExitsOnClosedBar(const MqlRates &rates[], int lastIdx, const MqlR
             if(StringLen(exitV.status_text) > 0)
                g_lastApiStatus = exitV.status_text;
 
-            if(exitV.called && exitV.should_close)
+            if(exitV.api_error)
             {
-               apiExitDecisionByDir[dirIdx] = 2;
-               apiExitReasonByDir[dirIdx]   = exitV.reason;
+               AQ_ApiCbRecordFailure(g_apiCb, AccountInfoInteger(ACCOUNT_LOGIN), TimeCurrent(),
+                                     InpApiCbFailLimit, InpApiCbCooldownMin, exitV.status_text);
             }
             else if(exitV.called)
             {
-               apiExitDecisionByDir[dirIdx] = 1;
+               AQ_ApiCbRecordSuccess(g_apiCb, AccountInfoInteger(ACCOUNT_LOGIN));
+               if(exitV.should_close)
+               {
+                  apiExitDecisionByDir[dirIdx] = 2;
+                  apiExitReasonByDir[dirIdx]   = exitV.reason;
+               }
+               else
+               {
+                  apiExitDecisionByDir[dirIdx] = 1;
+               }
             }
          }
 
@@ -2430,6 +2453,11 @@ void OnTick()
       FinishNoTradeBar(5, StringFormat("บล็อกข่าวแรง %s", g_news.nearest_high_desc), primaryPat.name, mlWinProb);
       return;
    }
+   if(AQ_IsWeekendEntryBlocked(InpUseWeekendGapGuard, InpFridayBlockHourSrv))
+   {
+      FinishNoTradeBar(5, StringFormat("บล็อกเปิดไม้เย็นวันศุกร์ (>= %02d:00 Srv กัน Gap)", InpFridayBlockHourSrv), primaryPat.name, mlWinProb);
+      return;
+   }
 
    // LightGBM v5 incorporates pat_group, D1 Macro, chop6, and 5-seed calibration
    double requiredMlProb = 0.0, dummyThrA = 0.0, dummyThrAp = 0.0;
@@ -2594,12 +2622,42 @@ void OnTick()
       return;
    }
 
-   //--- External LLM API Final Senior Price Action & Risk Critic Gate (Gemini / Groq)
+   //--- Cross-Chart Portfolio Open-Risk & Currency Correlation Guardrails
+   string corrCur = "";
+   int corrExpCnt = AQ_CountCorrelatedCurrencyExposure(InpMagicNumber, _Symbol, primaryPat.direction, corrCur);
+   if(InpMaxSameCurrencyDir > 0 && corrExpCnt >= InpMaxSameCurrencyDir)
+   {
+      FinishNoTradeBar(4, StringFormat("จำกัด Correlation %s (%d/%d ไม้)", corrCur, corrExpCnt, InpMaxSameCurrencyDir), primaryPat.name, mlWinProb);
+      return;
+   }
+
+   double preOpenRiskPct = AQ_CalcPortfolioOpenRiskPct(InpMagicNumber);
+   if(InpMaxPortfolioOpenRiskPct > 0.0)
+   {
+      double availRiskPct = InpMaxPortfolioOpenRiskPct - preOpenRiskPct;
+      if(availRiskPct < (InpBaseRiskPercent * 0.50))
+      {
+         FinishNoTradeBar(4, StringFormat("Risk รวมพอร์ตเต็ม (%.2f%%/%.2f%%)", preOpenRiskPct, InpMaxPortfolioOpenRiskPct), primaryPat.name, mlWinProb);
+         return;
+      }
+      while(plan.count > 1 && plan.total_risk_pct > availRiskPct)
+         ApplyTrancheLayout(plan, plan.count - 1, effectiveMult);
+      if(plan.total_risk_pct > availRiskPct)
+         plan.total_risk_pct = availRiskPct;
+   }
+
+   //--- External LLM API Final Senior Price Action & Risk Critic Gate (with Circuit Breaker + Post-API Guards)
+   long curLogin = AccountInfoInteger(ACCOUNT_LOGIN);
    if(StringLen(g_effectiveApiKey) <= 4)
       g_effectiveApiKey = AQ_ResolveEffectiveApiKey(InpApiKey);
    if(InpApiProvider != API_NONE && InpApiCheckEntry && StringLen(g_effectiveApiKey) > 4)
    {
-      if((TimeCurrent() - g_lastApiCallTime) >= InpApiMinCooldownSec)
+      int cbRemainMin = 0;
+      if(AQ_ApiCbIsOpen(g_apiCb, curLogin, TimeCurrent(), cbRemainMin))
+      {
+         g_lastApiStatus = StringFormat("API พักชั่วคราว (%dน.) -> AI ในเครื่อง", cbRemainMin);
+      }
+      else if((TimeCurrent() - g_lastApiCallTime) >= InpApiMinCooldownSec)
       {
          int    localTranches      = plan.count;
          int    maxAllowedTranches = MathMax(1, plan.count);
@@ -2610,6 +2668,7 @@ void OnTick()
          double dirDonch   = (primaryPat.direction > 0) ? donchRaw : (1.0 - donchRaw);
          string recentCandles = AQ_BuildRecentCandlesText(rates, lastIdx, 16, _Digits);
 
+         AQ_ApiStaggerJitter(curLogin, _Symbol, 2);
          ApiEntryVerdict entryV = AQ_AskApiEntryDecision(InpApiProvider, g_effectiveApiKey, g_resolvedApiModel, InpApiModel,
                                                          InpApiTimeoutMs, _Symbol, FormatTfName(Period()),
                                                          primaryPat.direction, primaryPat.name, primaryPat.confidence,
@@ -2627,19 +2686,49 @@ void OnTick()
          if(StringLen(entryV.status_text) > 0)
             g_lastApiStatus = entryV.status_text;
          if(entryV.called)
-            Print("AuraQuant v5.16 API Verdict [", _Symbol, "]: ", entryV.status_text);
+            Print("AuraQuant v5.17 API Verdict [", _Symbol, "]: ", entryV.status_text);
 
-         if(entryV.called)
+         if(entryV.api_error)
          {
+            AQ_ApiCbRecordFailure(g_apiCb, curLogin, TimeCurrent(), InpApiCbFailLimit, InpApiCbCooldownMin, entryV.status_text);
+            // Still protect against price drift after a slow failed API timeout before local fallback entry
+            double fbLiveEntry = entry, fbDriftPct = 0.0;
+            ulong  fbLatMs = 0;
+            string fbAbort = "";
+            if(!AQ_CheckPostApiGuard(primaryPat.direction, sigPrice, slDist, atrVal, InpMaxSpreadAtrRatio,
+                                     apiReqStartMs, 0, InpMaxDriftSlPct, fbLiveEntry, fbDriftPct, fbLatMs, fbAbort))
+            {
+               FinishNoTradeBar(5, fbAbort, primaryPat.name, mlWinProb);
+               return;
+            }
+            if(fbLiveEntry > 0.0)
+            {
+               entry = fbLiveEntry;
+               sl    = NormalizeDouble((primaryPat.direction > 0) ? (entry - slDist) : (entry + slDist), _Digits);
+            }
+         }
+         else if(entryV.called)
+         {
+            AQ_ApiCbRecordSuccess(g_apiCb, curLogin);
+
             double liveEntry = entry;
             double driftSlPct = 0.0;
             ulong  apiLatencyMs = 0;
             string driftAbortReason = "";
-            bool   postApiOk = AQ_CheckPostApiGuard(primaryPat.direction, sigPrice, slDist, atrVal,
-                                                    InpMaxSpreadAtrRatio, apiReqStartMs,
-                                                    InpMaxApiLatencyMs, InpMaxDriftSlPct,
-                                                    liveEntry, driftSlPct, apiLatencyMs, driftAbortReason);
+            bool   guardOk = AQ_CheckPostApiGuard(primaryPat.direction, sigPrice, slDist, atrVal,
+                                                  InpMaxSpreadAtrRatio, apiReqStartMs,
+                                                  InpMaxApiLatencyMs, InpMaxDriftSlPct,
+                                                  liveEntry, driftSlPct, apiLatencyMs, driftAbortReason);
 
+            double liveBarrierRR = barrierRR;
+            string barAbortReason = "";
+            bool   postBarrierOk = !InpUsePriceActionZones ||
+                                   AQ_CheckPostApiBarrierRR(primaryPat.direction, liveEntry, slDist, atrVal,
+                                                            sr.nearest_support, sr.nearest_resistance,
+                                                            isSweep, 1.15, liveBarrierRR, barAbortReason);
+
+            bool   postApiOk      = (guardOk && postBarrierOk);
+            string postAbortMsg   = !guardOk ? driftAbortReason : barAbortReason;
             bool   apiApproved    = (entryV.approved && entryV.tranches > 0);
             int    cappedTranches = apiApproved ? MathMax(1, MathMin(maxAllowedTranches, entryV.tranches)) : 0;
             bool   isDowngraded   = (apiApproved && cappedTranches < localTranches);
@@ -2647,7 +2736,7 @@ void OnTick()
 
             if(InpLogGeminiAB)
             {
-               AQ_LogGeminiABVerdict(AccountInfoInteger(ACCOUNT_LOGIN),
+               AQ_LogGeminiABVerdict(curLogin,
                                      _Symbol,
                                      FormatTfName(Period()),
                                      rates[lastIdx].time,
@@ -2667,7 +2756,7 @@ void OnTick()
                                      estTp,
                                      estRR,
                                      _Digits,
-                                     isDriftAborted ? driftAbortReason : entryV.reason);
+                                     isDriftAborted ? postAbortMsg : entryV.reason);
             }
 
             if(!apiApproved)
@@ -2677,12 +2766,12 @@ void OnTick()
             }
             if(!postApiOk)
             {
-               Print("AuraQuant v5.16 Post-API Drift/Latency Abort [", _Symbol, "]: ", driftAbortReason);
-               FinishNoTradeBar(5, driftAbortReason, primaryPat.name, mlWinProb);
+               Print("AuraQuant v5.17 Post-API Abort [", _Symbol, "]: ", postAbortMsg);
+               FinishNoTradeBar(5, postAbortMsg, primaryPat.name, mlWinProb);
                return;
             }
 
-            // Refresh live price & re-anchor SL cleanly after passing post-API drift guard
+            // Refresh live price & re-anchor SL cleanly after passing post-API drift & BarrierRR guards
             if(liveEntry > 0.0)
             {
                entry = liveEntry;
@@ -2700,12 +2789,79 @@ void OnTick()
       }
    }
 
-   //--- Execute Breathable-SL Split-Tranche Sniper Orders
-   double minLot = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
-   double totalLots = QuantizeLotForRisk(plan.total_risk_pct, entry, sl);
-   while(plan.count > 1 && (totalLots / (double)plan.count) < minLot)
-      plan.count--;
+   //--- Acquire Cross-Chart Atomic Entry Lock, Verify Safe Lot (Hard-Reject) & Execute
+   if(!AQ_TryAcquirePortfolioEntryLock(curLogin, InpMagicNumber, 6))
+   {
+      FinishNoTradeBar(4, "รอคิวเปิดออเดอร์ข้ามกราฟไม่ทัน", primaryPat.name, mlWinProb);
+      return;
+   }
 
+   // Re-verify cross-chart portfolio caps inside lock to eliminate multi-chart race conditions
+   int lockedPortPos = CountOpenBotPositions("");
+   if(InpMaxTotalPortfolioPos > 0 && lockedPortPos >= InpMaxTotalPortfolioPos)
+   {
+      AQ_ReleasePortfolioEntryLock(curLogin, InpMagicNumber);
+      FinishNoTradeBar(4, "พอร์ตรวมเต็มเพดานแล้ว", primaryPat.name, mlWinProb);
+      return;
+   }
+   string lockedCorrCur = "";
+   int lockedCorrCnt = AQ_CountCorrelatedCurrencyExposure(InpMagicNumber, _Symbol, primaryPat.direction, lockedCorrCur);
+   if(InpMaxSameCurrencyDir > 0 && lockedCorrCnt >= InpMaxSameCurrencyDir)
+   {
+      AQ_ReleasePortfolioEntryLock(curLogin, InpMagicNumber);
+      FinishNoTradeBar(4, StringFormat("จำกัด Correlation %s (%d/%d ไม้)", lockedCorrCur, lockedCorrCnt, InpMaxSameCurrencyDir), primaryPat.name, mlWinProb);
+      return;
+   }
+   double lockedOpenRisk = AQ_CalcPortfolioOpenRiskPct(InpMagicNumber);
+   if(InpMaxPortfolioOpenRiskPct > 0.0)
+   {
+      double availAfterLock = InpMaxPortfolioOpenRiskPct - lockedOpenRisk;
+      if(availAfterLock < (InpBaseRiskPercent * 0.50))
+      {
+         AQ_ReleasePortfolioEntryLock(curLogin, InpMagicNumber);
+         FinishNoTradeBar(4, StringFormat("Risk รวมพอร์ตเต็ม (%.2f%%/%.2f%%)", lockedOpenRisk, InpMaxPortfolioOpenRiskPct), primaryPat.name, mlWinProb);
+         return;
+      }
+      while(plan.count > 1 && plan.total_risk_pct > availAfterLock)
+         ApplyTrancheLayout(plan, plan.count - 1, effectiveMult);
+      if(plan.total_risk_pct > availAfterLock)
+         plan.total_risk_pct = availAfterLock;
+   }
+
+   // Step down multi-tranches if splitting would cause minLot to overshoot per-tranche risk
+   double singleActualRisk = 0.0;
+   while(plan.count > 1)
+   {
+      double minTrancheWeight = plan.weights[plan.count - 1];
+      double testRisk = 0.0;
+      double testLot  = AQ_ComputeSafeLot(_Symbol, plan.total_risk_pct * minTrancheWeight,
+                                          InpMaxRiskOvershootMult, InpMaxLotSize, entry, sl, testRisk);
+      if(testLot > 0.0)
+         break;
+      ApplyTrancheLayout(plan, plan.count - 1, effectiveMult);
+   }
+
+   double primarySafeLot = AQ_ComputeSafeLot(_Symbol, plan.total_risk_pct, InpMaxRiskOvershootMult,
+                                             InpMaxLotSize, entry, sl, singleActualRisk);
+   if(primarySafeLot <= 0.0)
+   {
+      AQ_ReleasePortfolioEntryLock(curLogin, InpMagicNumber);
+      FinishNoTradeBar(5, StringFormat("Hard-Reject: MinLot ดัน Risk %.2f%% > %.2f%%",
+                                       singleActualRisk, plan.total_risk_pct * MathMax(1.0, InpMaxRiskOvershootMult)),
+                       primaryPat.name, mlWinProb);
+      return;
+   }
+   if(InpMaxPortfolioOpenRiskPct > 0.0 && (lockedOpenRisk + singleActualRisk) > (InpMaxPortfolioOpenRiskPct * 1.15))
+   {
+      AQ_ReleasePortfolioEntryLock(curLogin, InpMagicNumber);
+      FinishNoTradeBar(5, StringFormat("Hard-Reject: Risk รวมจริง %.2f%% > %.2f%%",
+                                       lockedOpenRisk + singleActualRisk, InpMaxPortfolioOpenRiskPct),
+                       primaryPat.name, mlWinProb);
+      return;
+   }
+
+   string modeTag = (InpExitMgmtMode == EXIT_MODE_SIMPLE_BE) ? "BE" : ((InpExitMgmtMode == EXIT_MODE_BASELINE) ? "BS" : "5S");
+   string patCode = AQ_ShortPatternCode(primaryPat.name);
    int openedCount = 0;
    double totalOpenedLots = 0.0;
    for(int t = 0; t < plan.count; t++)
@@ -2716,9 +2872,13 @@ void OnTick()
       double tpDist = MathMin(rTarget * slDist, maxTpAtr * atrVal);
       tpDist = MathMax(tpDist, MathMax(minStopDist * 1.5, 0.90 * slDist));
       double tp = NormalizeDouble((primaryPat.direction > 0) ? (entry + tpDist) : (entry - tpDist), _Digits);
-      double trancheLot = QuantizeLotForRisk(plan.total_risk_pct * weight, entry, sl);
+      double trancheActualRisk = 0.0;
+      double trancheLot = AQ_ComputeSafeLot(_Symbol, plan.total_risk_pct * weight,
+                                            InpMaxRiskOvershootMult, InpMaxLotSize, entry, sl, trancheActualRisk);
+      if(trancheLot <= 0.0)
+         continue;
 
-      string comment = StringFormat("AQ5:%s:T%d", StringSubstr(primaryPat.name, 0, 11), t + 1);
+      string comment = StringFormat("AQ517:%s:%s:T%d", modeTag, patCode, t + 1);
       bool sent = (primaryPat.direction > 0)
                   ? g_trade.Buy(trancheLot, _Symbol, 0.0, sl, tp, comment)
                   : g_trade.Sell(trancheLot, _Symbol, 0.0, sl, tp, comment);
@@ -2730,9 +2890,10 @@ void OnTick()
       }
       else
       {
-         Print("AuraQuant v5 Tranche ", t + 1, " Failed: ", g_trade.ResultRetcode(), " ", g_trade.ResultRetcodeDescription());
+         Print("AuraQuant v5.17 Tranche ", t + 1, " Failed: ", g_trade.ResultRetcode(), " ", g_trade.ResultRetcodeDescription());
       }
    }
+   AQ_ReleasePortfolioEntryLock(curLogin, InpMagicNumber);
 
    if(openedCount > 0)
    {
