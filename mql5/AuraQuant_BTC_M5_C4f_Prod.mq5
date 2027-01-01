@@ -756,7 +756,7 @@ void OnTick()
    if(curBarTime == 0 || curBarTime == g_lastBarTime) return;
    g_lastBarTime = curBarTime;
 
-   MqlRates rates[3];
+   MqlRates rates[];
    ArraySetAsSeries(rates, true);
    if(CopyRates(_Symbol, PERIOD_M5, 0, 3, rates) < 3) return;
    MqlRates bar1 = rates[1]; // just-closed M5 bar `t`
