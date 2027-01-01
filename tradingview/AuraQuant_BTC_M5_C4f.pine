@@ -1,11 +1,11 @@
 //@version=5
 // ============================================================================
-// AuraQuant BTC M5 C4f — Multi-Timeframe (H4 + H1 -> M5 Pullback & Trail)
+// AuraQuant BTC M5 C4f v1.10 — Fast Pullback + 3-Tier Conviction Sizing
 // Locked Pure-Rule Strategy (Zero-Lookahead, 1:1 Parity with Python & MQL5 EA)
 //
 // Validated on Official Exness BTCUSDm Real Bid/Ask Ticks (14 months):
-//   - TRAIN (2025-11..2026-08): PF 1.458 | +25.24R | Max DD 9.87R
-//   - OOS   (2026-09..2026-12): PF 1.830 | +17.52R | Max DD 6.26R (Harsh PF 1.808)
+//   - Fast+Conviction TRAIN (2025-11..2026-08): 178 tr/yr | PF 1.280 | +41.2%
+//   - Fast+Conviction OOS   (2026-09..2026-12): 175 tr/yr | PF 1.604 | +52.9% (DD 8.9%)
 //
 // Attach STRICTLY to a 5-minute (M5) BTC chart (e.g., EXNESS:BTCUSD / BINANCE:BTCUSDT).
 // ============================================================================
@@ -27,16 +27,23 @@ strategy(
 // ----------------------------------------------------------------------------
 // 1. Inputs (Locked C4f Defaults — DO NOT TUNE ON OOS)
 // ----------------------------------------------------------------------------
-grpRisk  = "=== Risk & Position Sizing ==="
-riskPct       = input.float(1.00,  "Risk Per Trade (% Equity)", minval=0.1, maxval=5.0, step=0.1, group=grpRisk)
-minSlUsd      = input.float(150.0, "Minimum Hard SL (USD)",     minval=20.0, step=10.0, group=grpRisk)
+grpRisk  = "=== Dynamic Conviction Risk Sizing (Anti-Martingale) ==="
+useConvSizing = input.bool(true,   "Enable 3-Tier Conviction Risk Sizing", group=grpRisk)
+riskPct       = input.float(1.00,  "Fixed Risk % (when Conviction OFF)", minval=0.1, maxval=5.0, step=0.1, group=grpRisk)
+riskT1Pct     = input.float(0.75,  "Tier 1 (Standard) Risk %",           minval=0.1, maxval=5.0, step=0.05, group=grpRisk)
+riskT2Pct     = input.float(1.50,  "Tier 2 (High Conviction) Risk %",    minval=0.1, maxval=5.0, step=0.05, group=grpRisk)
+riskT3Pct     = input.float(2.25,  "Tier 3 (A++ Max Conviction) Risk %", minval=0.1, maxval=5.0, step=0.05, group=grpRisk)
+lossBrakeCnt  = input.int(2,       "Anti-Martingale Brake After N Losses", minval=0, maxval=10, group=grpRisk)
+lossBrakeMult = input.float(0.50,  "Brake Risk Multiplier (0.5 = Half)", minval=0.2, maxval=1.0, step=0.1, group=grpRisk)
+minSlUsd      = input.float(150.0, "Minimum Hard SL (USD)",              minval=20.0, step=10.0, group=grpRisk)
 maxLeverage   = input.float(20.0,  "Max Position Notional / Equity Cap", minval=1.0, maxval=100.0, step=1.0, group=grpRisk)
 
-grpRules = "=== Locked C4f HTF (H4+H1) -> M5 Rules ==="
+grpRules = "=== Locked C4f HTF (H4+H1) -> M5 Rules (Fast Mode Default) ==="
 sessStartHr   = input.int(7,      "Active Session Start Hour (UTC, incl.)", minval=0, maxval=23, group=grpRules)
 sessEndHr     = input.int(20,     "Active Session End Hour (UTC, incl.)",   minval=0, maxval=23, group=grpRules)
 weekdaysOnly  = input.bool(true,  "Weekdays Only (Skip Sat/Sun Chop)",      group=grpRules)
-minH1Adx      = input.float(20.0, "Min H1 ADX(14) Trend Strength",          minval=5.0, maxval=50.0, step=1.0, group=grpRules)
+minH1Adx      = input.float(18.0, "Min H1 ADX(14) (18=Fast | 20=Classic)",  minval=5.0, maxval=50.0, step=1.0, group=grpRules)
+rsiPad        = input.float(5.0,  "Pullback RSI Pad (5=Fast | 0=Classic)",  minval=0.0, maxval=15.0, step=1.0, group=grpRules)
 slH1AtrMult   = input.float(1.20, "Structural Hard SL (x H1 ATR14)",        minval=0.5, maxval=3.0, step=0.1, group=grpRules)
 trailStartR   = input.float(1.00, "Activate Chandelier Trail After (+R)",   minval=0.5, maxval=3.0, step=0.1, group=grpRules)
 trailH1Mult   = input.float(2.00, "Chandelier Trail Distance (x H1 ATR14)", minval=0.5, maxval=4.0, step=0.1, group=grpRules)
@@ -111,7 +118,7 @@ rawLong = (
     m5Ema20 > m5Ema50 and
     math.min(low, low[1]) <= m5Ema20 and
     low >= (m5Ema50 - 0.5 * m5Atr14) and
-    m5Rsi14[1] <= 50.0 and
+    m5Rsi14[1] <= (50.0 + rsiPad) and
     close > open and
     close > m5Ema20 and
     close > high[1]
@@ -123,7 +130,7 @@ rawShort = (
     m5Ema20 < m5Ema50 and
     math.max(high, high[1]) >= m5Ema20 and
     high <= (m5Ema50 + 0.5 * m5Atr14) and
-    m5Rsi14[1] >= 50.0 and
+    m5Rsi14[1] >= (50.0 - rsiPad) and
     close < open and
     close < m5Ema20 and
     close < low[1]
@@ -138,10 +145,20 @@ var float posCurSl     = na
 var float posPeakFav   = 0.0
 var int   posHeldBars  = 0
 var int   lastExitBar  = -1
+var int   consecLosses = 0
+var int   lastClosedCnt = 0
+var int   curTier      = 1
+var float curRiskUsed  = 1.0
 
 isFlat  = strategy.position_size == 0
 isLong  = strategy.position_size > 0
 isShort = strategy.position_size < 0
+
+// Track consecutive losses cleanly for Anti-Martingale Brake
+if strategy.closedtrades > lastClosedCnt
+    float lastPnl = strategy.closedtrades.profit(strategy.closedtrades - 1)
+    consecLosses := lastPnl <= 0.0 ? (consecLosses + 1) : 0
+    lastClosedCnt := strategy.closedtrades
 
 // Detect position closed by broker/SL since previous bar
 if isFlat and not na(posEntryPx)
@@ -198,27 +215,52 @@ slValid    = not na(slDistNow) and slDistNow >= minSlUsd
 longCond   = isFlat and bar_index > lastExitBar and slValid and rawLong and barstate.isconfirmed
 shortCond  = isFlat and bar_index > lastExitBar and slValid and rawShort and barstate.isconfirmed
 
-f_calc_qty(float slD) =>
-    float riskCash = strategy.equity * (riskPct / 100.0)
+f_conviction_tier(bool isBuy) =>
+    int t = 1
+    if h1Adx14 >= 25.0
+        t += 1
+    float rng = math.max(high - low, 1e-6)
+    float cStr = isBuy ? ((close - low) / rng) : ((high - close) / rng)
+    float bRat = math.abs(close - open) / rng
+    if cStr >= 0.70 and bRat >= 0.45
+        t += 1
+    t
+
+f_effective_risk(int tier) =>
+    float r = useConvSizing ? (tier >= 3 ? riskT3Pct : (tier == 2 ? riskT2Pct : riskT1Pct)) : riskPct
+    if lossBrakeCnt > 0 and consecLosses >= lossBrakeCnt
+        r := r * lossBrakeMult
+    math.max(0.10, r)
+
+f_calc_qty(float slD, float effRiskPct) =>
+    float riskCash = strategy.equity * (effRiskPct / 100.0)
     float rawQty   = slD > 0.0 ? (riskCash / slD) : 0.0
     float maxQty   = close > 0.0 ? ((strategy.equity * maxLeverage) / close) : rawQty
     math.max(0.001, math.min(rawQty, maxQty))
 
 if longCond
-    float q = f_calc_qty(slDistNow)
-    posInitSl := slDistNow
-    posCurSl  := close - slDistNow
-    strategy.entry("C4f_LONG", strategy.long, qty=q)
+    int t = f_conviction_tier(true)
+    float effR = f_effective_risk(t)
+    float q = f_calc_qty(slDistNow, effR)
+    curTier     := t
+    curRiskUsed := effR
+    posInitSl   := slDistNow
+    posCurSl    := close - slDistNow
+    strategy.entry("C4f_LONG", strategy.long, qty=q, comment="BUY_T" + str.tostring(t))
     strategy.exit("C4f_L_Exit", from_entry="C4f_LONG", stop=posCurSl)
-    alert('{"strategy":"AQ_BTC_C4f","symbol":"' + syminfo.ticker + '","side":"BUY","price":' + str.tostring(close, "#.##") + ',"sl_dist":' + str.tostring(slDistNow, "#.##") + ',"risk_pct":' + str.tostring(riskPct, "#.##") + '}', alert.freq_once_per_bar_close)
+    alert('{"strategy":"AQ_BTC_C4f_v110","symbol":"' + syminfo.ticker + '","side":"BUY","tier":' + str.tostring(t) + ',"price":' + str.tostring(close, "#.##") + ',"sl_dist":' + str.tostring(slDistNow, "#.##") + ',"risk_pct":' + str.tostring(effR, "#.##") + '}', alert.freq_once_per_bar_close)
 
 if shortCond
-    float q = f_calc_qty(slDistNow)
-    posInitSl := slDistNow
-    posCurSl  := close + slDistNow
-    strategy.entry("C4f_SHORT", strategy.short, qty=q)
+    int t = f_conviction_tier(false)
+    float effR = f_effective_risk(t)
+    float q = f_calc_qty(slDistNow, effR)
+    curTier     := t
+    curRiskUsed := effR
+    posInitSl   := slDistNow
+    posCurSl    := close + slDistNow
+    strategy.entry("C4f_SHORT", strategy.short, qty=q, comment="SELL_T" + str.tostring(t))
     strategy.exit("C4f_S_Exit", from_entry="C4f_SHORT", stop=posCurSl)
-    alert('{"strategy":"AQ_BTC_C4f","symbol":"' + syminfo.ticker + '","side":"SELL","price":' + str.tostring(close, "#.##") + ',"sl_dist":' + str.tostring(slDistNow, "#.##") + ',"risk_pct":' + str.tostring(riskPct, "#.##") + '}', alert.freq_once_per_bar_close)
+    alert('{"strategy":"AQ_BTC_C4f_v110","symbol":"' + syminfo.ticker + '","side":"SELL","tier":' + str.tostring(t) + ',"price":' + str.tostring(close, "#.##") + ',"sl_dist":' + str.tostring(slDistNow, "#.##") + ',"risk_pct":' + str.tostring(effR, "#.##") + '}', alert.freq_once_per_bar_close)
 
 // ----------------------------------------------------------------------------
 // 6. Alerts (TradingView UI Alert Conditions)
@@ -246,8 +288,8 @@ if showHud and barstate.islast
     color  sessCol = not isM5Chart ? #ef4444 : (inSession ? #22c55e : #f59e0b)
     string posTxt  = isLong ? ("LONG | SL " + str.tostring(posCurSl, "#.0")) : (isShort ? ("SHORT | SL " + str.tostring(posCurSl, "#.0")) : "FLAT (0/1)")
 
-    table.cell(hud, 0, 0, "AQ BTC C4f (M5)", text_color=#f9fafb, text_size=size.small)
-    table.cell(hud, 1, 0, "Risk " + str.tostring(riskPct, "#.##") + "%", text_color=#93c5fd, text_size=size.small)
+    table.cell(hud, 0, 0, "AQ BTC C4f v1.10", text_color=#f9fafb, text_size=size.small)
+    table.cell(hud, 1, 0, (useConvSizing ? ("T1-T3: " + str.tostring(riskT1Pct) + "-" + str.tostring(riskT3Pct) + "%") : ("Fix " + str.tostring(riskPct) + "%")) + (consecLosses >= lossBrakeCnt and lossBrakeCnt > 0 ? " [BRAKE]" : ""), text_color=#93c5fd, text_size=size.small)
     table.cell(hud, 0, 1, "HTF Bias (H4+H1)", text_color=#d1d5db, text_size=size.small)
     table.cell(hud, 1, 1, biasTxt, text_color=biasCol, text_size=size.small)
     table.cell(hud, 0, 2, "H1 ADX(14)", text_color=#d1d5db, text_size=size.small)

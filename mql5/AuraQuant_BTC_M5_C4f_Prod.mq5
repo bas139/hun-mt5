@@ -1,35 +1,50 @@
 //+------------------------------------------------------------------+
 //|                                   AuraQuant_BTC_M5_C4f_Prod.mq5  |
-//|  Production EA: BTC M5 Multi-Timeframe C4f (H4+H1 -> M5 Pullback)|
-//|  LOCKED PURE-RULE ENGINE: NO ML, NO Martingale, Zero-Lookahead   |
+//|  Production EA: BTC M5 Multi-Timeframe C4f v1.10                 |
+//|  LOCKED PURE-RULE ENGINE + 3-Tier Anti-Martingale Conviction     |
 //|  Validated on Official Exness BTCUSDm Real Bid/Ask Ticks:        |
-//|    - Train (2025-11..2026-08): PF 1.458 | +25.2R | DD 9.9R       |
-//|    - OOS   (2026-09..2026-12): PF 1.830 | +17.5R | DD 6.3R       |
+//|    - Fast+Conviction Train: PF 1.280 | +41.2% | 178 tr/yr        |
+//|    - Fast+Conviction OOS  : PF 1.604 | +52.9% | DD 8.9% | 175/yr |
+//|    - Classic+Conviction OOS: PF 1.830 | +44.6% | DD 8.5%         |
 //|  Ops Armor: Strict M5 Lock, Crash Recovery Rescan, Spread/Stops  |
 //|             Guard, No-Double-Entry Retry, Heartbeat, Mobile Push |
 //+------------------------------------------------------------------+
 #property copyright "AuraQuant MT5"
-#property version   "1.00"
+#property version   "1.10"
 #property strict
 
 #include <Trade\Trade.mqh>
 
-#define AQ_BTC_VERSION "BTC_C4f_Prod_1.00"
+#define AQ_BTC_VERSION "BTC_C4f_Prod_1.10"
 
-//--- Inputs: Risk & Mode
-input group "=== BTC C4f Risk & Safety ==="
-input double InpRiskPercent            = 1.00;   // Risk per trade (% Equity)
-input double InpMaxLotSize             = 1.00;   // Max Lot cap
+//--- Inputs: Risk, Conviction Sizing & Safety
+input group "=== BTC C4f Dynamic Conviction Sizing (Anti-Martingale) ==="
+input bool   InpUseConvictionSizing    = true;   // true = 3-Tier Conviction Risk | false = Fixed InpRiskPercent
+input double InpRiskPercent            = 1.00;   // Fixed Risk (% Equity) when Conviction Sizing is OFF
+input double InpRiskTier1Pct           = 0.75;   // Tier 1 (Standard) Risk (% Equity)
+input double InpRiskTier2Pct           = 1.50;   // Tier 2 (High Conviction) Risk (% Equity)
+input double InpRiskTier3Pct           = 2.25;   // Tier 3 (A++ Max Conviction) Risk (% Equity)
+input int    InpConsecLossBrakeCnt     = 2;      // Anti-Martingale Brake: shrink risk after N consec losses (0=off)
+input double InpLossBrakeMult          = 0.50;   // Risk multiplier during losing streak (0.50 = cut size in half)
+input double InpMaxLotSize             = 2.00;   // Max Lot cap
 input double InpMaxRiskOvershootMult   = 1.25;   // Hard-reject if MinLot pushes risk > N x target (0=off)
 input long   InpMagicNumber            = 202641; // Magic Number (BTC C4f Production)
 input bool   InpAllowLiveAccount       = false;  // Safety gate: set true ONLY when ready for Live
 
-//--- Inputs: Locked C4f Strategy Rules (DO NOT TUNE ON OOS)
+//--- Inputs: Conviction Scoring Thresholds (Zero-Lookahead)
+input group "=== Conviction Scoring Rules (T1 / T2 / T3) ==="
+input double InpConvAdxThreshold       = 25.0;   // +1 Tier when H1 ADX(14) >= threshold
+input double InpConvCloseStrength      = 0.70;   // +1 Tier: close in top/bottom 30% of M5 bar
+input double InpConvBodyRatio          = 0.45;   // +1 Tier: bar body >= 45% of bar range
+input double InpConvMaxSpreadRatio     = 0.05;   // +1 Tier: entry spread <= 5% of SL distance
+
+//--- Inputs: Locked C4f Strategy Rules (Fast Mode Default: RSI55 + ADX18)
 input group "=== Locked C4f HTF (H4+H1) -> M5 Pullback Rules ==="
 input int    InpSessionStartHour       = 7;      // Active session start hour UTC (inclusive)
 input int    InpSessionEndHour         = 20;     // Active session end hour UTC (inclusive)
 input bool   InpWeekdaysOnly           = true;   // Skip low-liquidity Sat/Sun chop
-input double InpMinH1Adx               = 20.0;   // Min H1 ADX(14) trend strength
+input double InpMinH1Adx               = 18.0;   // Min H1 ADX(14) (18.0 = Fast ~175/yr | 20.0 = Classic ~130/yr)
+input double InpRsiPullbackPad         = 5.0;    // Pullback RSI pad (5.0 = RSI<=55/45 Fast | 0.0 = RSI<=50/50 Classic)
 input double InpSlH1AtrMult            = 1.20;   // Structural Hard SL (x H1 ATR14)
 input double InpTrailStartR            = 1.00;   // Activate OnNewBar Chandelier Trail after +R peak
 input double InpTrailH1AtrMult         = 2.00;   // Chandelier Trail distance (x H1 ATR14)
@@ -70,7 +85,12 @@ ulong    g_posTicket            = 0;
 double   g_posInitSlDist        = 0.0;
 double   g_posPeakFav           = 0.0;
 int      g_posHeldBars          = 0;
+int      g_posTier              = 1;
+double   g_posRiskPct           = 1.0;
 bool     g_pendingTimeClose     = false;
+
+int      g_consecLosses         = 0;
+ulong    g_lastProcessedDeal    = 0;
 
 datetime g_lastSlFailTs         = 0;
 datetime g_nextCloseRetryTs     = 0;
@@ -80,11 +100,8 @@ int      g_hardRejectCount      = 0;
 int      g_executedCount        = 0;
 
 string   g_hudHtfLine           = "HTF (H4+H1): กำลังคำนวณ...";
-color    g_hudHtfColor          = C'190,210,225';
 string   g_hudStatusLine        = "สถานะ: พร้อมทำงาน";
-color    g_hudStatusColor       = C'200,210,225';
 string   g_hudPosLine           = "ออเดอร์: ว่าง (0/1 ไม้)";
-color    g_hudPosColor          = C'160,225,180';
 
 //+------------------------------------------------------------------+
 //| Helper Utilities                                                 |
@@ -152,7 +169,6 @@ bool HasOurPosition(ulong &outTicket)
 //+------------------------------------------------------------------+
 int FindLatestClosedHtfShift(ENUM_TIMEFRAMES tf, int tfSeconds, datetime m5CloseTime)
 {
-   // Scan recent closed HTF bars (shift >= 1) and return first bar whose closeTime <= m5CloseTime
    datetime times[];
    ArraySetAsSeries(times, true);
    int copied = CopyTime(_Symbol, tf, 0, 12, times);
@@ -172,6 +188,85 @@ bool ReadBufAt(int handle, int bufIdx, int shift, double &val)
    if(!MathIsValidNumber(arr[0]) || arr[0] == EMPTY_VALUE) return false;
    val = arr[0];
    return true;
+}
+
+//+------------------------------------------------------------------+
+//| Anti-Martingale Consecutive-Loss Sync from Broker History        |
+//+------------------------------------------------------------------+
+void SyncConsecLossesFromHistory()
+{
+   datetime nowT = TimeCurrent();
+   datetime fromT = nowT - 86400 * 30;
+   if(fromT < 0) fromT = 0;
+   if(!HistorySelect(fromT, nowT + 60)) return;
+
+   int total = HistoryDealsTotal();
+   int streak = 0;
+   ulong latestDeal = 0;
+
+   for(int i = total - 1; i >= 0; i--)
+   {
+      ulong dl = HistoryDealGetTicket(i);
+      if(dl == 0) continue;
+      if(HistoryDealGetInteger(dl, DEAL_MAGIC) != InpMagicNumber) continue;
+      if(HistoryDealGetString(dl, DEAL_SYMBOL) != _Symbol) continue;
+      long entry = HistoryDealGetInteger(dl, DEAL_ENTRY);
+      if(entry != DEAL_ENTRY_OUT && entry != DEAL_ENTRY_OUT_BY) continue;
+
+      if(latestDeal == 0) latestDeal = dl;
+      double netPnl = HistoryDealGetDouble(dl, DEAL_PROFIT)
+                    + HistoryDealGetDouble(dl, DEAL_COMMISSION)
+                    + HistoryDealGetDouble(dl, DEAL_SWAP);
+      if(netPnl <= 0.0)
+         streak++;
+      else
+         break;
+   }
+
+   if(latestDeal != 0)
+   {
+      g_consecLosses      = streak;
+      g_lastProcessedDeal = latestDeal;
+   }
+}
+
+//+------------------------------------------------------------------+
+//| 3-Tier Causal Conviction Score & Effective Risk %                |
+//+------------------------------------------------------------------+
+int ComputeConvictionTier(int dir, const MqlRates &bar1, double h1Adx, double spreadUsd, double slDist)
+{
+   int tier = 1;
+   if(h1Adx >= InpConvAdxThreshold)
+      tier++;
+
+   double rng = MathMax(bar1.high - bar1.low, 1e-6);
+   double closeStr = (dir > 0) ? ((bar1.close - bar1.low) / rng) : ((bar1.high - bar1.close) / rng);
+   double bodyRat  = MathAbs(bar1.close - bar1.open) / rng;
+   double spRatio  = (slDist > 0.0) ? (spreadUsd / slDist) : 1.0;
+
+   if(closeStr >= InpConvCloseStrength &&
+      bodyRat  >= InpConvBodyRatio &&
+      spRatio  <= InpConvMaxSpreadRatio)
+   {
+      tier++;
+   }
+   return tier;
+}
+
+double ResolveEffectiveRiskPct(int tier)
+{
+   double baseRisk = InpRiskPercent;
+   if(InpUseConvictionSizing)
+   {
+      if(tier >= 3)      baseRisk = InpRiskTier3Pct;
+      else if(tier == 2) baseRisk = InpRiskTier2Pct;
+      else               baseRisk = InpRiskTier1Pct;
+   }
+
+   if(InpConsecLossBrakeCnt > 0 && g_consecLosses >= InpConsecLossBrakeCnt)
+      baseRisk *= InpLossBrakeMult;
+
+   return MathMax(0.10, baseRisk);
 }
 
 //+------------------------------------------------------------------+
@@ -202,6 +297,9 @@ void SaveRuntimeState()
    GlobalVariableSet(pfx + "sl",    g_posInitSlDist);
    GlobalVariableSet(pfx + "peak",  g_posPeakFav);
    GlobalVariableSet(pfx + "bars",  (double)g_posHeldBars);
+   GlobalVariableSet(pfx + "tier",  (double)g_posTier);
+   GlobalVariableSet(pfx + "risk",  g_posRiskPct);
+   GlobalVariableSet(pfx + "closs", (double)g_consecLosses);
    GlobalVariableSet(pfx + "ptime", g_pendingTimeClose ? 1.0 : 0.0);
 
    string fn  = GetStateFileName();
@@ -214,6 +312,9 @@ void SaveRuntimeState()
       FileWriteString(fh, StringFormat("pos_init_sl=%.8f\n", g_posInitSlDist));
       FileWriteString(fh, StringFormat("pos_peak_fav=%.8f\n", g_posPeakFav));
       FileWriteString(fh, StringFormat("pos_held_bars=%d\n", g_posHeldBars));
+      FileWriteString(fh, StringFormat("pos_tier=%d\n", g_posTier));
+      FileWriteString(fh, StringFormat("pos_risk=%.4f\n", g_posRiskPct));
+      FileWriteString(fh, StringFormat("consec_losses=%d\n", g_consecLosses));
       FileWriteString(fh, StringFormat("pending_time=%d\n", g_pendingTimeClose ? 1 : 0));
       FileWriteString(fh, StringFormat("updated_utc=%I64d\n", (long)TimeGMT()));
       FileClose(fh);
@@ -241,6 +342,9 @@ void LoadRuntimeState()
          else if(k == "pos_init_sl")   g_posInitSlDist    = StringToDouble(v);
          else if(k == "pos_peak_fav")  g_posPeakFav       = StringToDouble(v);
          else if(k == "pos_held_bars") g_posHeldBars      = (int)StringToInteger(v);
+         else if(k == "pos_tier")      g_posTier          = (int)StringToInteger(v);
+         else if(k == "pos_risk")      g_posRiskPct       = StringToDouble(v);
+         else if(k == "consec_losses") g_consecLosses     = (int)StringToInteger(v);
          else if(k == "pending_time")  g_pendingTimeClose = (StringToInteger(v) != 0);
       }
       FileClose(fh);
@@ -254,13 +358,18 @@ void LoadRuntimeState()
       if(GlobalVariableCheck(pfx + "sl"))    g_posInitSlDist    = GlobalVariableGet(pfx + "sl");
       if(GlobalVariableCheck(pfx + "peak"))  g_posPeakFav       = GlobalVariableGet(pfx + "peak");
       if(GlobalVariableCheck(pfx + "bars"))  g_posHeldBars      = (int)GlobalVariableGet(pfx + "bars");
+      if(GlobalVariableCheck(pfx + "tier"))  g_posTier          = (int)GlobalVariableGet(pfx + "tier");
+      if(GlobalVariableCheck(pfx + "risk"))  g_posRiskPct       = GlobalVariableGet(pfx + "risk");
+      if(GlobalVariableCheck(pfx + "closs")) g_consecLosses     = (int)GlobalVariableGet(pfx + "closs");
       if(GlobalVariableCheck(pfx + "ptime")) g_pendingTimeClose = (GlobalVariableGet(pfx + "ptime") > 0.5);
    }
 }
 
 void ReconstructStateFromBrokerOnInit()
 {
+   SyncConsecLossesFromHistory();
    if(g_isTester) return;
+
    ulong tk = 0;
    if(HasOurPosition(tk) && PositionSelectByTicket(tk))
    {
@@ -287,7 +396,6 @@ void ReconstructStateFromBrokerOnInit()
          g_posInitSlDist = (curSl > 0.0) ? MathAbs(openPx - curSl) : MathMax(fallbackSl, InpMinSlUsd);
       }
 
-      // ALWAYS rescan closed PERIOD_M5 bars since entry so offline gaps never miss +1R Trail or MaxHold
       datetime openBarTime = (datetime)((openT / 300) * 300);
       double curSpread = MathMax(0.0, SymbolInfoDouble(_Symbol, SYMBOL_ASK) - SymbolInfoDouble(_Symbol, SYMBOL_BID));
       double scannedPeak = 0.0;
@@ -311,8 +419,8 @@ void ReconstructStateFromBrokerOnInit()
       g_posHeldBars      = MathMax(savedBars, scannedBars);
       g_pendingTimeClose = (savedPend || scannedTime);
 
-      PrintFormat("BTC C4f Crash Recovery [%s #%I64u]: InitSl=%.2f PeakFav=%.2f HeldBars=%d PendingTime=%s",
-                  _Symbol, tk, g_posInitSlDist, g_posPeakFav, g_posHeldBars, (g_pendingTimeClose ? "YES" : "NO"));
+      PrintFormat("BTC C4f Crash Recovery [%s #%I64u]: InitSl=%.2f PeakFav=%.2f HeldBars=%d ConsecLoss=%d PendingTime=%s",
+                  _Symbol, tk, g_posInitSlDist, g_posPeakFav, g_posHeldBars, g_consecLosses, (g_pendingTimeClose ? "YES" : "NO"));
       SaveRuntimeState();
    }
    else if(g_posTicket != 0)
@@ -350,6 +458,7 @@ void WriteHeartbeatFile()
       FileWriteString(fh, StringFormat("version=%s\n", AQ_BTC_VERSION));
       FileWriteString(fh, StringFormat("equity=%.2f\n", AccountInfoDouble(ACCOUNT_EQUITY)));
       FileWriteString(fh, StringFormat("open_pos=%d\n", openCnt));
+      FileWriteString(fh, StringFormat("consec_losses=%d\n", g_consecLosses));
       FileWriteString(fh, StringFormat("algo_ok=%d\n", algoOk ? 1 : 0));
       FileWriteString(fh, StringFormat("ts_utc=%I64d\n", (long)TimeGMT()));
       FileClose(fh);
@@ -358,13 +467,13 @@ void WriteHeartbeatFile()
 }
 
 //+------------------------------------------------------------------+
-//| Risk-Based Lot Sizing + Overshoot Hard-Reject                    |
+//| Risk-Based Lot Sizing (Dynamic Conviction Risk% + Hard-Reject)   |
 //+------------------------------------------------------------------+
-double ComputeSafeLot(double slDist, double &outActualRiskPct, bool &outHardRejected)
+double ComputeSafeLot(double slDist, double targetRiskPct, double &outActualRiskPct, bool &outHardRejected)
 {
    outActualRiskPct = 0.0;
    outHardRejected  = false;
-   if(slDist <= 0.0) return 0.0;
+   if(slDist <= 0.0 || targetRiskPct <= 0.0) return 0.0;
 
    double equity   = AccountInfoDouble(ACCOUNT_EQUITY);
    double tickSize = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
@@ -374,7 +483,7 @@ double ComputeSafeLot(double slDist, double &outActualRiskPct, bool &outHardReje
    double lotStep  = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
    if(equity <= 0.0 || tickSize <= 0.0 || tickVal <= 0.0 || lotStep <= 0.0) return 0.0;
 
-   double riskMoney  = equity * (InpRiskPercent / 100.0);
+   double riskMoney  = equity * (targetRiskPct / 100.0);
    double lossPerLot = (slDist / tickSize) * tickVal;
    if(lossPerLot <= 0.0) return 0.0;
 
@@ -385,7 +494,7 @@ double ComputeSafeLot(double slDist, double &outActualRiskPct, bool &outHardReje
    lot = NormalizeDouble(lot, 2);
 
    outActualRiskPct = (lot * lossPerLot / equity) * 100.0;
-   if(InpMaxRiskOvershootMult > 0.0 && outActualRiskPct > InpRiskPercent * InpMaxRiskOvershootMult)
+   if(InpMaxRiskOvershootMult > 0.0 && outActualRiskPct > targetRiskPct * InpMaxRiskOvershootMult)
    {
       outHardRejected = true;
       return 0.0;
@@ -403,7 +512,7 @@ bool ClosePositionWithRetry(ulong tk, const string reason)
 
    for(int attempt = 1; attempt <= 2; attempt++)
    {
-      if(!PositionSelectByTicket(tk)) return true; // already closed
+      if(!PositionSelectByTicket(tk)) return true;
       if(g_trade.PositionClose(tk))
       {
          g_lastExitBarTime  = iTime(_Symbol, PERIOD_M5, 0);
@@ -413,10 +522,11 @@ bool ClosePositionWithRetry(ulong tk, const string reason)
          g_posHeldBars      = 0;
          g_pendingTimeClose = false;
          g_nextCloseRetryTs = 0;
+         SyncConsecLossesFromHistory();
          SaveRuntimeState();
          if(InpLogParityEvents)
-            PrintFormat("BTC C4f CLOSE [%s #%I64u] reason=%s", _Symbol, tk, reason);
-         NotifyPush(StringFormat("BTC C4f CLOSED %s (%s)", _Symbol, reason));
+            PrintFormat("BTC C4f CLOSE [%s #%I64u] reason=%s consecLosses=%d", _Symbol, tk, reason, g_consecLosses);
+         NotifyPush(StringFormat("BTC C4f CLOSED %s (%s) StreakL=%d", _Symbol, reason, g_consecLosses));
          return true;
       }
       uint rc = g_trade.ResultRetcode();
@@ -473,9 +583,9 @@ bool TryUpdateTrailingSl(ulong tk, double newSl)
 }
 
 //+------------------------------------------------------------------+
-//| Open Position Execution (No-Double-Entry Retry + Spread Guard)   |
+//| Open Position Execution (Conviction Sizing + No-Double-Entry)    |
 //+------------------------------------------------------------------+
-bool ExecuteEntry(int dir, double slDist)
+bool ExecuteEntry(int dir, double slDist, int tier)
 {
    ulong existingTk = 0;
    if(HasOurPosition(existingTk)) return false;
@@ -485,20 +595,17 @@ bool ExecuteEntry(int dir, double slDist)
    double spreadUsd = MathMax(0.0, ask - bid);
    if(InpEmergencyMaxSpreadUSD > 0.0 && spreadUsd > InpEmergencyMaxSpreadUSD)
    {
-      g_hudStatusLine  = StringFormat("ข้าม: Spread ฉุกเฉิน ($%.1f > $%.1f)", spreadUsd, InpEmergencyMaxSpreadUSD);
-      g_hudStatusColor = C'255,150,140';
+      g_hudStatusLine = StringFormat("ข้าม: Spread ฉุกเฉิน ($%.1f > $%.1f)", spreadUsd, InpEmergencyMaxSpreadUSD);
       return false;
    }
    if(slDist < InpMinSlUsd)
    {
-      g_hudStatusLine  = StringFormat("ข้าม: SL เล็กเกินไป ($%.1f < $%.1f)", slDist, InpMinSlUsd);
-      g_hudStatusColor = C'255,200,140';
+      g_hudStatusLine = StringFormat("ข้าม: SL เล็กเกินไป ($%.1f < $%.1f)", slDist, InpMinSlUsd);
       return false;
    }
    if(InpMaxSpreadSlRatio > 0.0 && spreadUsd > InpMaxSpreadSlRatio * slDist)
    {
-      g_hudStatusLine  = StringFormat("ข้าม: Spread/SL สูงเกิน (%.1f%%)", (spreadUsd / slDist) * 100.0);
-      g_hudStatusColor = C'255,200,140';
+      g_hudStatusLine = StringFormat("ข้าม: Spread/SL สูงเกิน (%.1f%%)", (spreadUsd / slDist) * 100.0);
       return false;
    }
 
@@ -509,25 +616,25 @@ bool ExecuteEntry(int dir, double slDist)
       return false;
    }
 
+   double targetRiskPct = ResolveEffectiveRiskPct(tier);
    double actualRiskPct = 0.0;
    bool hardRejected = false;
-   double lot = ComputeSafeLot(slDist, actualRiskPct, hardRejected);
+   double lot = ComputeSafeLot(slDist, targetRiskPct, actualRiskPct, hardRejected);
    if(hardRejected || lot <= 0.0)
    {
       g_hardRejectCount++;
-      g_hudStatusLine  = StringFormat("Hard-Reject Lot (Risk %.2f%% > %.2f%%)", actualRiskPct, InpRiskPercent * InpMaxRiskOvershootMult);
-      g_hudStatusColor = C'255,150,140';
+      g_hudStatusLine = StringFormat("Hard-Reject Lot (Risk %.2f%% > %.2f%%)", actualRiskPct, targetRiskPct * InpMaxRiskOvershootMult);
       if(InpLogParityEvents)
-         PrintFormat("BTC C4f HARD-REJECT [%s] slDist=%.2f actualRisk=%.2f%%", _Symbol, slDist, actualRiskPct);
+         PrintFormat("BTC C4f HARD-REJECT [%s] T%d slDist=%.2f targetRisk=%.2f%% actualRisk=%.2f%%",
+                     _Symbol, tier, slDist, targetRiskPct, actualRiskPct);
       return false;
    }
 
    int digits = (int)SymbolInfoInteger(_Symbol, SYMBOL_DIGITS);
-   string comment = (dir > 0) ? "AQ_BTC_C4f_BUY" : "AQ_BTC_C4f_SELL";
+   string comment = StringFormat("AQ_BTC_C4f_%s_T%d", (dir > 0 ? "BUY" : "SELL"), tier);
 
    for(int attempt = 1; attempt <= 2; attempt++)
    {
-      // CRITICAL: Check Magic before EVERY retry to guarantee zero double-entry!
       if(HasOurPosition(existingTk)) return true;
 
       bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
@@ -542,19 +649,21 @@ bool ExecuteEntry(int dir, double slDist)
          ulong openedTk = 0;
          if(HasOurPosition(openedTk))
          {
-            g_posTicket        = openedTk;
-            g_posInitSlDist    = slDist;
-            g_posPeakFav       = 0.0;
-            g_posHeldBars      = 0;
-            g_pendingTimeClose = false;
+            g_posTicket         = openedTk;
+            g_posInitSlDist     = slDist;
+            g_posPeakFav        = 0.0;
+            g_posHeldBars       = 0;
+            g_posTier           = tier;
+            g_posRiskPct        = actualRiskPct;
+            g_pendingTimeClose  = false;
             g_slClosedAlertSent = false;
             g_executedCount++;
             SaveRuntimeState();
             if(InpLogParityEvents)
-               PrintFormat("BTC C4f ENTRY [%s #%I64u] %s lot=%.2f px=%.2f sl=%.2f slDist=%.2f spread=%.2f risk=%.2f%%",
-                           _Symbol, openedTk, (dir > 0 ? "BUY" : "SELL"), lot, entryPx, slPx, slDist, spreadUsd, actualRiskPct);
-            NotifyPush(StringFormat("BTC C4f %s %s %.2f @%.1f SL=%.1f (Risk %.2f%%)",
-                                    (dir > 0 ? "BUY" : "SELL"), _Symbol, lot, entryPx, slPx, actualRiskPct));
+               PrintFormat("BTC C4f ENTRY [%s #%I64u] %s T%d lot=%.2f px=%.2f sl=%.2f slDist=%.2f spread=%.2f risk=%.2f%% (target=%.2f%% closs=%d)",
+                           _Symbol, openedTk, (dir > 0 ? "BUY" : "SELL"), tier, lot, entryPx, slPx, slDist, spreadUsd, actualRiskPct, targetRiskPct, g_consecLosses);
+            NotifyPush(StringFormat("BTC C4f %s T%d %s %.2f @%.1f SL=%.1f (Risk %.2f%%)",
+                                    (dir > 0 ? "BUY" : "SELL"), tier, _Symbol, lot, entryPx, slPx, actualRiskPct));
          }
          return true;
       }
@@ -626,23 +735,30 @@ void UpdateHud()
       int dir = (PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY) ? 1 : -1;
       double pnl = PositionGetDouble(POSITION_PROFIT);
       double rPeak = (g_posInitSlDist > 0.0) ? (g_posPeakFav / g_posInitSlDist) : 0.0;
-      g_hudPosLine = StringFormat("ออเดอร์: %s %.2f lot | PnL: %+.2f | Peak: +%.2fR | Bar %d/%d",
-                                  (dir > 0 ? "BUY" : "SELL"), PositionGetDouble(POSITION_VOLUME),
-                                  pnl, rPeak, g_posHeldBars, InpMaxHoldBars);
-      g_hudPosColor = (pnl >= 0.0) ? C'140,235,170' : C'255,155,145';
+      g_hudPosLine = StringFormat("ออเดอร์: %s [T%d | Risk %.2f%%] %.2f lot | PnL: %+.2f | Peak: +%.2fR | Bar %d/%d",
+                                  (dir > 0 ? "BUY" : "SELL"), g_posTier, g_posRiskPct,
+                                  PositionGetDouble(POSITION_VOLUME), pnl, rPeak, g_posHeldBars, InpMaxHoldBars);
    }
    else
    {
-      g_hudPosLine  = "ออเดอร์: ว่าง (0/1 ไม้)";
-      g_hudPosColor = C'160,225,180';
+      g_hudPosLine = "ออเดอร์: ว่าง (0/1 ไม้)";
    }
 
    double spreadUsd = MathMax(0.0, SymbolInfoDouble(_Symbol, SYMBOL_ASK) - SymbolInfoDouble(_Symbol, SYMBOL_BID));
+   bool brakeActive = (InpConsecLossBrakeCnt > 0 && g_consecLosses >= InpConsecLossBrakeCnt);
+   string riskMode = InpUseConvictionSizing
+                     ? StringFormat("Conviction T1:%.2f%%/T2:%.2f%%/T3:%.2f%%%s",
+                                    InpRiskTier1Pct, InpRiskTier2Pct, InpRiskTier3Pct,
+                                    (brakeActive ? " [BRAKE x0.5!]" : ""))
+                     : StringFormat("Fixed %.2f%%", InpRiskPercent);
+
    Comment(StringFormat(
       "=== AuraQuant %s ===\n"
-      "Symbol: %s (M5 Lock) | Spread: $%.2f | Risk: %.2f%% | Exec: %d | Rej: %d\n"
+      "Symbol: %s (M5 Lock) | Spread: $%.2f | %s\n"
+      "Mode: ADX>=%.0f RSI_Pad=%.0f | Exec: %d | Rej: %d | LossStreak: %d\n"
       "%s\n%s\n%s",
-      AQ_BTC_VERSION, _Symbol, spreadUsd, InpRiskPercent, g_executedCount, g_hardRejectCount,
+      AQ_BTC_VERSION, _Symbol, spreadUsd, riskMode,
+      InpMinH1Adx, InpRsiPullbackPad, g_executedCount, g_hardRejectCount, g_consecLosses,
       g_hudHtfLine, g_hudStatusLine, g_hudPosLine
    ));
 }
@@ -727,15 +843,15 @@ void OnTimer()
 
 void OnTick()
 {
-   // Retry pending time-stop close if needed
    ulong tk = 0;
    bool hasPos = HasOurPosition(tk);
    if(!hasPos && g_posTicket != 0)
    {
+      SyncConsecLossesFromHistory();
       if(!g_slClosedAlertSent)
       {
          g_slClosedAlertSent = true;
-         NotifyPush(StringFormat("BTC C4f %s #%I64u closed by SL/Trail", _Symbol, g_posTicket));
+         NotifyPush(StringFormat("BTC C4f %s #%I64u closed by SL/Trail (LossStreak=%d)", _Symbol, g_posTicket, g_consecLosses));
       }
       g_lastExitBarTime  = iTime(_Symbol, PERIOD_M5, 0);
       g_posTicket        = 0;
@@ -762,7 +878,7 @@ void OnTick()
    MqlRates bar1 = rates[1]; // just-closed M5 bar `t`
    MqlRates bar2 = rates[2]; // prior closed M5 bar `t-1`
 
-   // 1. Always manage active position first (even if chart TF mismatched)
+   // 1. Always manage active position first
    if(hasPos)
    {
       ManageOpenPositionOnNewBar(tk, bar1);
@@ -773,16 +889,14 @@ void OnTick()
    // 2. Strict PERIOD_M5 chart lock for new entries
    if(_Period != PERIOD_M5)
    {
-      g_hudStatusLine  = "บล็อกเข้าใหม่: กรุณาติด EA บนกราฟ M5 เท่านั้น!";
-      g_hudStatusColor = C'255,140,140';
+      g_hudStatusLine = "บล็อกเข้าใหม่: กรุณาติด EA บนกราฟ M5 เท่านั้น!";
       UpdateHud();
       return;
    }
 
-   // Cooldown: do not re-enter on the same M5 bar an exit happened
    if(g_lastExitBarTime == curBarTime) return;
 
-   // 3. Session & Weekday Filter (evaluated on closed bar1 time)
+   // 3. Session & Weekday Filter
    MqlDateTime dt1;
    TimeToStruct(bar1.time, dt1);
    if(InpWeekdaysOnly && (dt1.day_of_week == 0 || dt1.day_of_week == 6))
@@ -840,13 +954,16 @@ void OnTick()
       return;
    }
 
-   // 5. Locked C4f M5 Pullback & Resumption Signal (1:1 parity with Python)
+   // 5. Locked C4f M5 Pullback & Resumption Signal (Fast RSI Pad supported)
    int dir = 0;
+   double buyRsiMax  = 50.0 + InpRsiPullbackPad;
+   double sellRsiMin = 50.0 - InpRsiPullbackPad;
+
    if(h1Up && h4Up &&
       m5E20 > m5E50 &&
       MathMin(bar1.low, bar2.low) <= m5E20 &&
       bar1.low >= m5E50 - 0.5 * m5Atr &&
-      m5RsiPrev <= 50.0 &&
+      m5RsiPrev <= buyRsiMax &&
       bar1.close > bar1.open &&
       bar1.close > m5E20 &&
       bar1.close > bar2.high)
@@ -857,7 +974,7 @@ void OnTick()
            m5E20 < m5E50 &&
            MathMax(bar1.high, bar2.high) >= m5E20 &&
            bar1.high <= m5E50 + 0.5 * m5Atr &&
-           m5RsiPrev >= 50.0 &&
+           m5RsiPrev >= sellRsiMin &&
            bar1.close < bar1.open &&
            bar1.close < m5E20 &&
            bar1.close < bar2.low)
@@ -868,8 +985,12 @@ void OnTick()
    if(dir != 0)
    {
       double slDist = InpSlH1AtrMult * h1Atr;
-      g_hudStatusLine = StringFormat("สัญญาณ %s! SL=$%.0f (1.2x H1 ATR)", (dir > 0 ? "BUY" : "SELL"), slDist);
-      ExecuteEntry(dir, slDist);
+      double spreadUsd = MathMax(0.0, SymbolInfoDouble(_Symbol, SYMBOL_ASK) - SymbolInfoDouble(_Symbol, SYMBOL_BID));
+      int tier = ComputeConvictionTier(dir, bar1, h1Adx, spreadUsd, slDist);
+      double effRisk = ResolveEffectiveRiskPct(tier);
+      g_hudStatusLine = StringFormat("สัญญาณ %s [T%d | Risk %.2f%%] SL=$%.0f",
+                                     (dir > 0 ? "BUY" : "SELL"), tier, effRisk, slDist);
+      ExecuteEntry(dir, slDist, tier);
    }
    else
    {

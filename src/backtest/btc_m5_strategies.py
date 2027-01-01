@@ -1002,6 +1002,7 @@ def run_btc_c4f_htf_pullback(
     trail_h1_atr_mult: float = 2.0,
     trail_start_r: float = 1.0,
     adx_min: float = 20.0,
+    rsi_pullback_pad: float = 0.0,
     session_start_hour: int = 7,
     session_end_hour: int = 20,
     weekdays_only: bool = True,
@@ -1075,7 +1076,7 @@ def run_btc_c4f_htf_pullback(
             and e20 > e50
             and min(l, float(lows[t - 1])) <= e20
             and l >= e50 - 0.5 * a14
-            and prev_rsi <= 50.0
+            and prev_rsi <= (50.0 + rsi_pullback_pad)
             and c > o
             and c > e20
             and c > float(highs[t - 1])
@@ -1086,7 +1087,7 @@ def run_btc_c4f_htf_pullback(
             and e20 < e50
             and max(h, float(highs[t - 1])) >= e20
             and h <= e50 + 0.5 * a14
-            and prev_rsi >= 50.0
+            and prev_rsi >= (50.0 - rsi_pullback_pad)
             and c < o
             and c < e20
             and c < float(lows[t - 1])

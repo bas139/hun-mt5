@@ -20,6 +20,7 @@ from src.backtest.btc_m5_strategies import (
 ROOT = Path(__file__).resolve().parents[1]
 EA_PATH = ROOT / "mql5" / "AuraQuant_BTC_M5_C4f_Prod.mq5"
 PRESET_PATH = ROOT / "mql5" / "AuraQuant_BTC_M5_C4f_Exness_Risk10.set"
+FAST_PRESET_PATH = ROOT / "mql5" / "AuraQuant_BTC_M5_C4f_Fast_Conviction.set"
 PINE_PATH = ROOT / "tradingview" / "AuraQuant_BTC_M5_C4f.pine"
 
 
@@ -114,8 +115,14 @@ def test_mql5_btc_c4f_prod_static_audit():
     src = EA_PATH.read_text(encoding="utf-8")
     preset = PRESET_PATH.read_text(encoding="utf-8")
 
+    fast_preset = FAST_PRESET_PATH.read_text(encoding="utf-8")
     assert "InpMagicNumber            = 202641" in src
     assert "InpRiskPercent            = 1.00" in src
+    assert "InpUseConvictionSizing    = true" in src
+    assert "ComputeConvictionTier(" in src
+    assert "ResolveEffectiveRiskPct(" in src
+    assert "SyncConsecLossesFromHistory()" in src
+    assert "MqlRates rates[];" in src
     assert "InpAllowLiveAccount       = false" in src
     assert "_Period != PERIOD_M5" in src
     assert "FindLatestClosedHtfShift(PERIOD_H1, 3600" in src
@@ -128,15 +135,22 @@ def test_mql5_btc_c4f_prod_static_audit():
     assert re.search(r"InpMagicNumber=202641", preset)
     assert re.search(r"InpRiskPercent=1\.00", preset)
     assert re.search(r"InpAllowLiveAccount=false", preset)
+    assert re.search(r"InpUseConvictionSizing=true", fast_preset)
+    assert re.search(r"InpRiskTier3Pct=2\.25", fast_preset)
+    assert re.search(r"InpMinH1Adx=18\.0", fast_preset)
+    assert re.search(r"InpRsiPullbackPad=5\.0", fast_preset)
+    assert re.search(r"InpAllowLiveAccount=false", fast_preset)
 
 
 def test_pinescript_btc_c4f_static_audit():
-    """Verify TradingView Pine Script v5 uses non-repainting HTF lookups, Risk% sizing, and alerts."""
+    """Verify TradingView Pine Script v5 uses non-repainting HTF lookups, Conviction sizing, and alerts."""
     pine = PINE_PATH.read_text(encoding="utf-8")
     assert "//@version=5" in pine
     assert 'request.security(\n    syminfo.tickerid, "60"' in pine
     assert 'request.security(\n    syminfo.tickerid, "240"' in pine
     assert "barstate.isconfirmed" in pine
+    assert "f_conviction_tier(" in pine
+    assert "f_effective_risk(" in pine
     assert "slH1AtrMult" in pine
     assert "trailH1Mult" in pine
     assert "alertcondition(longCond" in pine
