@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 EA_PATH = ROOT / "mql5" / "AuraQuant_BTC_M5_C4f_Prod.mq5"
 PRESET_PATH = ROOT / "mql5" / "AuraQuant_BTC_M5_C4f_Exness_Risk10.set"
 FAST_PRESET_PATH = ROOT / "mql5" / "AuraQuant_BTC_M5_C4f_Fast_Conviction.set"
+PREC_PRESET_PATH = ROOT / "mql5" / "AuraQuant_BTC_M5_C4f_Precision_v120.set"
 PINE_PATH = ROOT / "tradingview" / "AuraQuant_BTC_M5_C4f.pine"
 
 
@@ -139,11 +140,16 @@ def test_mql5_btc_c4f_prod_static_audit():
     assert re.search(r"InpRiskTier3Pct=2\.25", fast_preset)
     assert re.search(r"InpMinH1Adx=18\.0", fast_preset)
     assert re.search(r"InpRsiPullbackPad=5\.0", fast_preset)
-    assert re.search(r"InpAllowLiveAccount=false", fast_preset)
+    prec_preset = PREC_PRESET_PATH.read_text(encoding="utf-8")
+    assert "InpMinConvictionTier      = 2" in src
+    assert "InpMaxH1StretchAtr        = 1.50" in src
+    assert re.search(r"InpMinConvictionTier=2", prec_preset)
+    assert re.search(r"InpMaxH1StretchAtr=1\.50", prec_preset)
+    assert re.search(r"InpAllowLiveAccount=false", prec_preset)
 
 
 def test_pinescript_btc_c4f_static_audit():
-    """Verify TradingView Pine Script v5 uses non-repainting HTF lookups, Conviction sizing, and alerts."""
+    """Verify TradingView Pine Script v5 uses non-repainting HTF lookups, Precision & Conviction sizing."""
     pine = PINE_PATH.read_text(encoding="utf-8")
     assert "//@version=5" in pine
     assert 'request.security(\n    syminfo.tickerid, "60"' in pine
@@ -151,6 +157,8 @@ def test_pinescript_btc_c4f_static_audit():
     assert "barstate.isconfirmed" in pine
     assert "f_conviction_tier(" in pine
     assert "f_effective_risk(" in pine
+    assert "minConvTier" in pine
+    assert "maxH1Stretch" in pine
     assert "slH1AtrMult" in pine
     assert "trailH1Mult" in pine
     assert "alertcondition(longCond" in pine

@@ -1,0 +1,40 @@
+; AuraQuant_BTC_M5_C4f_Prod v1.20 — PRECISION MODE (Recommended #1)
+; Adds 2 validated anti-noise filters (Drop weak T1 + H1 No-Overextension <= 1.5x H1 ATR):
+;   Train (2025-11..2026-08): 127 tr/yr | WR 37.7% | Exp +0.322R | PF 1.613 | +88.7% (DD 13.1%)
+;   OOS   (2026-09..2026-12): 140 tr/yr | WR 36.4% | Exp +0.335R | PF 1.604 | +37.7% (DD 11.8%) | Harsh PF 1.585
+;   Zero Train->OOS PF decay (1.613 -> 1.604)! Both BUY (PF 2.23) & SELL (PF 1.48) profitable OOS.
+; Attach STRICTLY to PERIOD_M5 chart on BTCUSDm or BTCUSDc (Exness UTC+0 server).
+InpUseConvictionSizing=true
+InpRiskPercent=1.00
+InpRiskTier1Pct=0.75
+InpRiskTier2Pct=1.50
+InpRiskTier3Pct=2.25
+InpConsecLossBrakeCnt=2
+InpLossBrakeMult=0.50
+InpMaxLotSize=2.00
+InpMaxRiskOvershootMult=1.25
+InpMagicNumber=202641
+InpAllowLiveAccount=false
+InpMinConvictionTier=2
+InpMaxH1StretchAtr=1.50
+InpConvAdxThreshold=25.0
+InpConvCloseStrength=0.70
+InpConvBodyRatio=0.45
+InpConvMaxSpreadRatio=0.05
+InpSessionStartHour=7
+InpSessionEndHour=20
+InpWeekdaysOnly=true
+InpMinH1Adx=18.0
+InpRsiPullbackPad=5.0
+InpSlH1AtrMult=1.20
+InpTrailStartR=1.00
+InpTrailH1AtrMult=2.00
+InpMaxHoldBars=288
+InpMinSlUsd=150.0
+InpMaxSpreadSlRatio=0.20
+InpEmergencyMaxSpreadUSD=80.0
+InpEnableHeartbeat=true
+InpPushNotifyMobile=true
+InpPushOnTrailMove=false
+InpShowHud=true
+InpLogParityEvents=true

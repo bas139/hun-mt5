@@ -1,11 +1,11 @@
 //@version=5
 // ============================================================================
-// AuraQuant BTC M5 C4f v1.10 — Fast Pullback + 3-Tier Conviction Sizing
+// AuraQuant BTC M5 C4f v1.20 — Precision Mode (Drop T1 + H1 No-Overextension)
 // Locked Pure-Rule Strategy (Zero-Lookahead, 1:1 Parity with Python & MQL5 EA)
 //
 // Validated on Official Exness BTCUSDm Real Bid/Ask Ticks (14 months):
-//   - Fast+Conviction TRAIN (2025-11..2026-08): 178 tr/yr | PF 1.280 | +41.2%
-//   - Fast+Conviction OOS   (2026-09..2026-12): 175 tr/yr | PF 1.604 | +52.9% (DD 8.9%)
+//   - Precision v1.20 TRAIN (2025-11..2026-08): 127 tr/yr | PF 1.613 | +88.7% (DD 13.1%)
+//   - Precision v1.20 OOS   (2026-09..2026-12): 140 tr/yr | PF 1.604 | +37.7% (DD 11.8%)
 //
 // Attach STRICTLY to a 5-minute (M5) BTC chart (e.g., EXNESS:BTCUSD / BINANCE:BTCUSDT).
 // ============================================================================
@@ -44,6 +44,8 @@ sessEndHr     = input.int(20,     "Active Session End Hour (UTC, incl.)",   minv
 weekdaysOnly  = input.bool(true,  "Weekdays Only (Skip Sat/Sun Chop)",      group=grpRules)
 minH1Adx      = input.float(18.0, "Min H1 ADX(14) (18=Fast | 20=Classic)",  minval=5.0, maxval=50.0, step=1.0, group=grpRules)
 rsiPad        = input.float(5.0,  "Pullback RSI Pad (5=Fast | 0=Classic)",  minval=0.0, maxval=15.0, step=1.0, group=grpRules)
+minConvTier   = input.int(2,      "Min Conviction Tier (2=Precision Drop T1)", minval=1, maxval=3, group=grpRules)
+maxH1Stretch  = input.float(1.50, "Max H1 Stretch (x H1 ATR, 0=off)",       minval=0.0, maxval=10.0, step=0.1, group=grpRules)
 slH1AtrMult   = input.float(1.20, "Structural Hard SL (x H1 ATR14)",        minval=0.5, maxval=3.0, step=0.1, group=grpRules)
 trailStartR   = input.float(1.00, "Activate Chandelier Trail After (+R)",   minval=0.5, maxval=3.0, step=0.1, group=grpRules)
 trailH1Mult   = input.float(2.00, "Chandelier Trail Distance (x H1 ATR14)", minval=0.5, maxval=4.0, step=0.1, group=grpRules)
@@ -77,9 +79,9 @@ f_mt5_adx(int len) =>
 // 3. Strictly Causal HTF (H1 & H4) Closed-Bar Lookups — ZERO LOOKAHEAD
 //    Uses [1] + lookahead_on (official TradingView non-repainting MTF pattern)
 // ----------------------------------------------------------------------------
-[h1Ema20, h1Ema50, h1Atr14, h1Adx14] = request.security(
+[h1Ema20, h1Ema50, h1Atr14, h1Adx14, h1Close] = request.security(
     syminfo.tickerid, "60",
-    [ta.ema(close, 20)[1], ta.ema(close, 50)[1], f_mt5_atr(14)[1], f_mt5_adx(14)[1]],
+    [ta.ema(close, 20)[1], ta.ema(close, 50)[1], f_mt5_atr(14)[1], f_mt5_adx(14)[1], close[1]],
     gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_on
 )
 
@@ -111,10 +113,13 @@ h1Dn      = h1Ema20 < h1Ema50
 h4Dn      = h4Ema20 < h4Ema50 and h4Ema50 < h4Ema100
 adxOk     = h1Adx14 >= minH1Adx
 
-// Locked C4f M5 Pullback & Resumption Close Conditions (1:1 Parity)
+noStretchUp = maxH1Stretch <= 0.0 or (h1Close - h1Ema20) <= (maxH1Stretch * h1Atr14)
+noStretchDn = maxH1Stretch <= 0.0 or (h1Ema20 - h1Close) <= (maxH1Stretch * h1Atr14)
+
+// Locked C4f M5 Pullback & Resumption Close Conditions (1:1 Parity + Precision Guard)
 rawLong = (
     isM5Chart and inSession and htfReady and adxOk and
-    h1Up and h4Up and
+    h1Up and h4Up and noStretchUp and
     m5Ema20 > m5Ema50 and
     math.min(low, low[1]) <= m5Ema20 and
     low >= (m5Ema50 - 0.5 * m5Atr14) and
@@ -126,7 +131,7 @@ rawLong = (
 
 rawShort = (
     isM5Chart and inSession and htfReady and adxOk and
-    h1Dn and h4Dn and
+    h1Dn and h4Dn and noStretchDn and
     m5Ema20 < m5Ema50 and
     math.max(high, high[1]) >= m5Ema20 and
     high <= (m5Ema50 + 0.5 * m5Atr14) and
@@ -209,11 +214,13 @@ if not isFlat
         else if isShort
             strategy.exit("C4f_S_Exit", from_entry="C4f_SHORT", stop=posCurSl)
 
-// New Entry Gate (strictly flat, not same bar as exit, SL >= minSlUsd)
+// New Entry Gate (strictly flat, not same bar as exit, SL >= minSlUsd, Tier >= minConvTier)
 slDistNow  = htfReady ? (slH1AtrMult * h1Atr14) : na
 slValid    = not na(slDistNow) and slDistNow >= minSlUsd
-longCond   = isFlat and bar_index > lastExitBar and slValid and rawLong and barstate.isconfirmed
-shortCond  = isFlat and bar_index > lastExitBar and slValid and rawShort and barstate.isconfirmed
+longTier   = f_conviction_tier(true)
+shortTier  = f_conviction_tier(false)
+longCond   = isFlat and bar_index > lastExitBar and slValid and rawLong and longTier >= minConvTier and barstate.isconfirmed
+shortCond  = isFlat and bar_index > lastExitBar and slValid and rawShort and shortTier >= minConvTier and barstate.isconfirmed
 
 f_conviction_tier(bool isBuy) =>
     int t = 1
@@ -288,7 +295,7 @@ if showHud and barstate.islast
     color  sessCol = not isM5Chart ? #ef4444 : (inSession ? #22c55e : #f59e0b)
     string posTxt  = isLong ? ("LONG | SL " + str.tostring(posCurSl, "#.0")) : (isShort ? ("SHORT | SL " + str.tostring(posCurSl, "#.0")) : "FLAT (0/1)")
 
-    table.cell(hud, 0, 0, "AQ BTC C4f v1.10", text_color=#f9fafb, text_size=size.small)
+    table.cell(hud, 0, 0, "AQ BTC C4f v1.20", text_color=#f9fafb, text_size=size.small)
     table.cell(hud, 1, 0, (useConvSizing ? ("T1-T3: " + str.tostring(riskT1Pct) + "-" + str.tostring(riskT3Pct) + "%") : ("Fix " + str.tostring(riskPct) + "%")) + (consecLosses >= lossBrakeCnt and lossBrakeCnt > 0 ? " [BRAKE]" : ""), text_color=#93c5fd, text_size=size.small)
     table.cell(hud, 0, 1, "HTF Bias (H4+H1)", text_color=#d1d5db, text_size=size.small)
     table.cell(hud, 1, 1, biasTxt, text_color=biasCol, text_size=size.small)

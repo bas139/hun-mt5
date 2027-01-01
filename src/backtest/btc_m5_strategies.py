@@ -1003,6 +1003,8 @@ def run_btc_c4f_htf_pullback(
     trail_start_r: float = 1.0,
     adx_min: float = 20.0,
     rsi_pullback_pad: float = 0.0,
+    min_conviction_tier: int = 1,
+    max_h1_stretch_atr: float = 0.0,
     session_start_hour: int = 7,
     session_end_hour: int = 20,
     weekdays_only: bool = True,
@@ -1029,6 +1031,7 @@ def run_btc_c4f_htf_pullback(
     h1_e50 = arr["h1_ema50"]
     h1_atr = arr["h1_atr14"]
     h1_adx = arr["h1_adx14"]
+    h1_c = arr["h1_close"]
     h4_e20 = arr["h4_ema20"]
     h4_e50 = arr["h4_ema50"]
     h4_slow = arr["h4_ema200"] if use_h4_ema200 else arr["h4_ema100"]
@@ -1080,6 +1083,7 @@ def run_btc_c4f_htf_pullback(
             and c > o
             and c > e20
             and c > float(highs[t - 1])
+            and (max_h1_stretch_atr <= 0.0 or (float(h1_c[t]) - float(h1_e20[t])) <= max_h1_stretch_atr * ha)
         ):
             direction = 1
         elif (
@@ -1091,6 +1095,7 @@ def run_btc_c4f_htf_pullback(
             and c < o
             and c < e20
             and c < float(lows[t - 1])
+            and (max_h1_stretch_atr <= 0.0 or (float(h1_e20[t]) - float(h1_c[t])) <= max_h1_stretch_atr * ha)
         ):
             direction = -1
 
@@ -1106,6 +1111,15 @@ def run_btc_c4f_htf_pullback(
             min_sl_usd=min_sl_usd,
         ):
             continue
+
+        if min_conviction_tier > 1:
+            rng = max(h - l, 1e-6)
+            c_str = ((c - l) / rng) if direction > 0 else ((h - c) / rng)
+            b_rat = abs(c - o) / rng
+            sp_rat = max(0.0, float(sp_open[t + 1])) / max(sl_dist, 1.0)
+            tier = 1 + (1 if float(h1_adx[t]) >= 25.0 else 0) + (1 if (c_str >= 0.70 and b_rat >= 0.45 and sp_rat <= 0.05) else 0)
+            if tier < min_conviction_tier:
+                continue
 
         tr = _simulate_btc_position(
             arr=arr,

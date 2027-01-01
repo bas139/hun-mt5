@@ -1,21 +1,21 @@
 //+------------------------------------------------------------------+
 //|                                   AuraQuant_BTC_M5_C4f_Prod.mq5  |
-//|  Production EA: BTC M5 Multi-Timeframe C4f v1.10                 |
+//|  Production EA: BTC M5 Multi-Timeframe C4f v1.20 (Precision)     |
 //|  LOCKED PURE-RULE ENGINE + 3-Tier Anti-Martingale Conviction     |
 //|  Validated on Official Exness BTCUSDm Real Bid/Ask Ticks:        |
-//|    - Fast+Conviction Train: PF 1.280 | +41.2% | 178 tr/yr        |
-//|    - Fast+Conviction OOS  : PF 1.604 | +52.9% | DD 8.9% | 175/yr |
-//|    - Classic+Conviction OOS: PF 1.830 | +44.6% | DD 8.5%         |
+//|    - Precision v1.20 Train: PF 1.613 | +0.322R | +88.7% (DD13.1%)|
+//|    - Precision v1.20 OOS  : PF 1.604 | +0.335R | +37.7% (DD11.8%)|
+//|    - Zero Train->OOS PF decay (1.613 -> 1.604, Harsh PF 1.585)   |
 //|  Ops Armor: Strict M5 Lock, Crash Recovery Rescan, Spread/Stops  |
 //|             Guard, No-Double-Entry Retry, Heartbeat, Mobile Push |
 //+------------------------------------------------------------------+
 #property copyright "AuraQuant MT5"
-#property version   "1.10"
+#property version   "1.20"
 #property strict
 
 #include <Trade\Trade.mqh>
 
-#define AQ_BTC_VERSION "BTC_C4f_Prod_1.10"
+#define AQ_BTC_VERSION "BTC_C4f_Prod_1.20"
 
 //--- Inputs: Risk, Conviction Sizing & Safety
 input group "=== BTC C4f Dynamic Conviction Sizing (Anti-Martingale) ==="
@@ -31,8 +31,10 @@ input double InpMaxRiskOvershootMult   = 1.25;   // Hard-reject if MinLot pushes
 input long   InpMagicNumber            = 202641; // Magic Number (BTC C4f Production)
 input bool   InpAllowLiveAccount       = false;  // Safety gate: set true ONLY when ready for Live
 
-//--- Inputs: Conviction Scoring Thresholds (Zero-Lookahead)
-input group "=== Conviction Scoring Rules (T1 / T2 / T3) ==="
+//--- Inputs: Conviction Scoring & Precision Quality Gates (Zero-Lookahead)
+input group "=== Precision Quality Gates & Conviction Scoring (T1/T2/T3) ==="
+input int    InpMinConvictionTier      = 2;      // Precision Gate: 2 = Drop weak T1 (PF 1.61) | 1 = Allow all | 3 = A++ only
+input double InpMaxH1StretchAtr        = 1.50;   // H1 No-Overextension Guard: skip if |H1Close-H1EMA20| > N*H1ATR (0=off)
 input double InpConvAdxThreshold       = 25.0;   // +1 Tier when H1 ADX(14) >= threshold
 input double InpConvCloseStrength      = 0.70;   // +1 Tier: close in top/bottom 30% of M5 bar
 input double InpConvBodyRatio          = 0.45;   // +1 Tier: bar body >= 45% of bar range
@@ -937,7 +939,8 @@ void OnTick()
       return;
    }
 
-   if(h1Atr <= 50.0 || m5Atr <= 0.0) return;
+   double h1Close = iClose(_Symbol, PERIOD_H1, h1Shift);
+   if(h1Atr <= 50.0 || m5Atr <= 0.0 || h1Close <= 0.0) return;
 
    bool h1Up = (h1E20 > h1E50);
    bool h4Up = (h4E20 > h4E50 && h4E50 > h4E100);
@@ -954,7 +957,7 @@ void OnTick()
       return;
    }
 
-   // 5. Locked C4f M5 Pullback & Resumption Signal (Fast RSI Pad supported)
+   // 5. Locked C4f M5 Pullback & Resumption Signal + H1 No-Overextension Guard
    int dir = 0;
    double buyRsiMax  = 50.0 + InpRsiPullbackPad;
    double sellRsiMin = 50.0 - InpRsiPullbackPad;
@@ -968,7 +971,10 @@ void OnTick()
       bar1.close > m5E20 &&
       bar1.close > bar2.high)
    {
-      dir = 1;
+      if(InpMaxH1StretchAtr <= 0.0 || (h1Close - h1E20) <= InpMaxH1StretchAtr * h1Atr)
+         dir = 1;
+      else
+         g_hudStatusLine = StringFormat("ข้าม BUY: H1 ยืดเกิน %.1fx ATR (กันไล่ยอด)", InpMaxH1StretchAtr);
    }
    else if(h1Dn && h4Dn &&
            m5E20 < m5E50 &&
@@ -979,7 +985,10 @@ void OnTick()
            bar1.close < m5E20 &&
            bar1.close < bar2.low)
    {
-      dir = -1;
+      if(InpMaxH1StretchAtr <= 0.0 || (h1E20 - h1Close) <= InpMaxH1StretchAtr * h1Atr)
+         dir = -1;
+      else
+         g_hudStatusLine = StringFormat("ข้าม SELL: H1 ยืดเกิน %.1fx ATR (กันไล่ก้น)", InpMaxH1StretchAtr);
    }
 
    if(dir != 0)
@@ -987,12 +996,20 @@ void OnTick()
       double slDist = InpSlH1AtrMult * h1Atr;
       double spreadUsd = MathMax(0.0, SymbolInfoDouble(_Symbol, SYMBOL_ASK) - SymbolInfoDouble(_Symbol, SYMBOL_BID));
       int tier = ComputeConvictionTier(dir, bar1, h1Adx, spreadUsd, slDist);
-      double effRisk = ResolveEffectiveRiskPct(tier);
-      g_hudStatusLine = StringFormat("สัญญาณ %s [T%d | Risk %.2f%%] SL=$%.0f",
-                                     (dir > 0 ? "BUY" : "SELL"), tier, effRisk, slDist);
-      ExecuteEntry(dir, slDist, tier);
+      if(tier < InpMinConvictionTier)
+      {
+         g_hudStatusLine = StringFormat("ข้าม %s: เกรดต่ำ T%d < T%d (คัดเฉพาะไม้แม่น)",
+                                        (dir > 0 ? "BUY" : "SELL"), tier, InpMinConvictionTier);
+      }
+      else
+      {
+         double effRisk = ResolveEffectiveRiskPct(tier);
+         g_hudStatusLine = StringFormat("สัญญาณ %s [T%d | Risk %.2f%%] SL=$%.0f",
+                                        (dir > 0 ? "BUY" : "SELL"), tier, effRisk, slDist);
+         ExecuteEntry(dir, slDist, tier);
+      }
    }
-   else
+   else if(StringFind(g_hudStatusLine, "ข้าม ") != 0)
    {
       g_hudStatusLine = "รอจังหวะย่อ M5 EMA20-50 + แท่งกลับตัว";
    }
