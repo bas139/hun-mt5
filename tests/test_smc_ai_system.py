@@ -175,6 +175,7 @@ def test_mql5_smc_ai_prod_all_5_pillars_static_audit():
     assert "StringSubstr(text, 0, 60)" in src    # OBJ_LABEL <= 63 chars
     assert "TERMINAL_SCREEN_DPI" in src          # High-DPI HUD scaling
     assert "CHART_FOREGROUND, false" in src      # Candles never obscure HUD
+    assert "OnChartEvent(" in src and 'HUD_PREFIX + "TOGGLE"' in src and "g_hudCollapsed" in src
     assert "EventKillTimer()" in src and "IndicatorRelease(" in src and "ClearVisualObjects()" in src
 
     assert re.search(r"InpHardDemoLock=true", xau) and re.search(r"InpMagicNumber=202651", xau) and re.search(r"InpMaxOpenPositions=0", xau)

@@ -183,6 +183,7 @@ string   g_hudBiasText        = "D1:- H1:- M15:- M5:-";
 string   g_hudAiAction        = "WAIT";
 string   g_hudAiReason        = "กำลังวิเคราะห์โครงสร้างตลาด...";
 double   g_lastM15Atr         = 0.0;
+bool     g_hudCollapsed       = false;
 
 //+------------------------------------------------------------------+
 //| Helper Utilities                                                 |
@@ -1058,11 +1059,11 @@ void RenderDarkThaiHud()
 
    int boxX   = (int)MathRound(14.0 * dpi);
    int boxY   = (int)MathRound(34.0 * dpi);
-   int boxW   = (int)MathRound(520.0 * dpi);
    int rowGap = (int)MathRound(24.0 * dpi);
    int sepOff = (int)MathRound(34.0 * dpi);
    int topOff = (int)MathRound(44.0 * dpi);
-   int boxH   = topOff + rowGap * 8 + (int)MathRound(18.0 * dpi);
+   int boxW   = g_hudCollapsed ? (int)MathRound(390.0 * dpi) : (int)MathRound(520.0 * dpi);
+   int boxH   = g_hudCollapsed ? (int)MathRound(34.0 * dpi)  : (topOff + rowGap * 8 + (int)MathRound(18.0 * dpi));
    int textX  = boxX + (int)MathRound(14.0 * dpi);
 
    string bg = HUD_PREFIX + "BG";
@@ -1082,6 +1083,64 @@ void RenderDarkThaiHud()
    ObjectSetInteger(0, bg, OBJPROP_YSIZE, boxH);
    ObjectSetInteger(0, bg, OBJPROP_BGCOLOR, C'15,23,42');
    ObjectSetInteger(0, bg, OBJPROP_BORDER_COLOR, C'65,78,96');
+
+   // Collapsible Toggle Button ("พับ [-]" / "กาง [+]")
+   string btn = HUD_PREFIX + "TOGGLE";
+   int btnW = (int)MathRound(68.0 * dpi);
+   int btnH = (int)MathRound(22.0 * dpi);
+   int btnX = boxX + boxW - btnW - (int)MathRound(8.0 * dpi);
+   int btnY = boxY + (int)MathRound(6.0 * dpi);
+   if(ObjectFind(0, btn) < 0)
+   {
+      ObjectCreate(0, btn, OBJ_BUTTON, 0, 0, 0);
+      ObjectSetInteger(0, btn, OBJPROP_CORNER, CORNER_LEFT_UPPER);
+      ObjectSetInteger(0, btn, OBJPROP_BACK, false);
+      ObjectSetInteger(0, btn, OBJPROP_SELECTABLE, false);
+      ObjectSetInteger(0, btn, OBJPROP_HIDDEN, true);
+      ObjectSetInteger(0, btn, OBJPROP_ZORDER, 5);
+   }
+   ObjectSetInteger(0, btn, OBJPROP_XDISTANCE, btnX);
+   ObjectSetInteger(0, btn, OBJPROP_YDISTANCE, btnY);
+   ObjectSetInteger(0, btn, OBJPROP_XSIZE, btnW);
+   ObjectSetInteger(0, btn, OBJPROP_YSIZE, btnH);
+   ObjectSetString(0, btn, OBJPROP_FONT, "Tahoma");
+   ObjectSetInteger(0, btn, OBJPROP_FONTSIZE, 8);
+   ObjectSetString(0, btn, OBJPROP_TEXT, g_hudCollapsed ? "กาง [+]" : "พับ [-]");
+   ObjectSetInteger(0, btn, OBJPROP_BGCOLOR, g_hudCollapsed ? C'234,179,8' : C'30,41,59');
+   ObjectSetInteger(0, btn, OBJPROP_COLOR, g_hudCollapsed ? C'15,23,42' : C'226,232,240');
+   ObjectSetInteger(0, btn, OBJPROP_BORDER_COLOR, g_hudCollapsed ? C'250,204,21' : C'71,85,105');
+   ObjectSetInteger(0, btn, OBJPROP_STATE, false);
+
+   ulong tks[];
+   int openCnt = GetOurPositions(tks);
+   double totalFloat = 0.0;
+   int beCnt = 0;
+   for(int i = 0; i < openCnt; i++)
+   {
+      if(PositionSelectByTicket(tks[i]))
+         totalFloat += PositionGetDouble(POSITION_PROFIT);
+      int ti = FindTrackIndex(tks[i]);
+      if(ti >= 0 && g_tracks[ti].beLocked) beCnt++;
+   }
+
+   string modeTag = InpEnableTurboM5 ? (InpTurboAllowBreak8 ? "TURBO T5" : "TURBO T4") : "SMC M15";
+   string demoTag = InpHardDemoLock ? "DEMO LOCK" : "UNLOCKED";
+
+   // Compact 1-line bar when folded -> hide separator & detail rows cleanly
+   if(g_hudCollapsed)
+   {
+      ObjectDelete(0, HUD_PREFIX + "SEP");
+      for(int r = 1; r <= 8; r++)
+         ObjectDelete(0, HUD_PREFIX + "L" + IntegerToString(r));
+
+      string miniTxt = (openCnt > 0)
+                       ? StringFormat("AuraQuant %s | %s | %d ไม้ (%+.2f)", modeTag, _Symbol, openCnt, totalFloat)
+                       : StringFormat("AuraQuant %s | %s | ว่าง [%s]", modeTag, _Symbol, g_hudAiAction);
+      color miniCol = (openCnt == 0) ? C'245,196,81' : ((totalFloat >= 0.0) ? C'74,222,128' : C'248,113,113');
+      SetHudRow(0, textX, boxY + (int)MathRound(9.0 * dpi), miniTxt, miniCol, 9);
+      ChartRedraw(0);
+      return;
+   }
 
    string sep = HUD_PREFIX + "SEP";
    if(ObjectFind(0, sep) < 0)
@@ -1112,20 +1171,6 @@ void RenderDarkThaiHud()
    bool dummyL=false, dummyO=false; double dummyD=0.0;
    double openRiskPct = ComputePortfolioOpenRiskPct(0, dummyL, dummyO, dummyD);
 
-   ulong tks[];
-   int openCnt = GetOurPositions(tks);
-   double totalFloat = 0.0;
-   int beCnt = 0;
-   for(int i = 0; i < openCnt; i++)
-   {
-      if(PositionSelectByTicket(tks[i]))
-         totalFloat += PositionGetDouble(POSITION_PROFIT);
-      int ti = FindTrackIndex(tks[i]);
-      if(ti >= 0 && g_tracks[ti].beLocked) beCnt++;
-   }
-
-   string modeTag = InpEnableTurboM5 ? (InpTurboAllowBreak8 ? "TURBO T5" : "TURBO T4") : "SMC M15";
-   string demoTag = InpHardDemoLock ? "DEMO LOCK" : "UNLOCKED";
    string l0 = StringFormat("AuraQuant %s | %s [%s]", modeTag, _Symbol, demoTag);
    string l1 = StringFormat("Spot: %.2f | Sp: %.1f (Sp/ATR %.3f / %.2f)", bid, sp, spRatio, InpMaxSpreadAtrRatio);
    string l2 = StringFormat("เทรนด์: %s", g_hudBiasText);
@@ -1239,6 +1284,8 @@ int OnInit()
    string gvBar = StringFormat("AQ_SMCAI_%I64d_%s_LASTBAR", InpMagicNumber, SanitizeId(_Symbol));
    if(!g_isTester && GlobalVariableCheck(gvBar))
       g_lastEntryBarTime = (datetime)GlobalVariableGet(gvBar);
+   string gvFold = StringFormat("AQ_SMCAI_%I64d_%s_HUDFOLD", InpMagicNumber, SanitizeId(_Symbol));
+   g_hudCollapsed = (!g_isTester && GlobalVariableCheck(gvFold) && GlobalVariableGet(gvFold) > 0.5);
 
    g_hM5Ema20  = iMA(_Symbol, PERIOD_M5,  20, 0, MODE_EMA, PRICE_CLOSE);
    g_hM5Ema50  = iMA(_Symbol, PERIOD_M5,  50, 0, MODE_EMA, PRICE_CLOSE);
@@ -1565,5 +1612,20 @@ void OnTick()
    }
 
    RenderDarkThaiHud();
+}
+
+void OnChartEvent(const int id, const long &lparam, const double &dparam, const string &sparam)
+{
+   if(id == CHARTEVENT_OBJECT_CLICK && sparam == HUD_PREFIX + "TOGGLE")
+   {
+      g_hudCollapsed = !g_hudCollapsed;
+      ObjectSetInteger(0, sparam, OBJPROP_STATE, false);
+      if(!g_isTester)
+      {
+         string gvFold = StringFormat("AQ_SMCAI_%I64d_%s_HUDFOLD", InpMagicNumber, SanitizeId(_Symbol));
+         GlobalVariableSet(gvFold, g_hudCollapsed ? 1.0 : 0.0);
+      }
+      RenderDarkThaiHud();
+   }
 }
 //+------------------------------------------------------------------+
