@@ -165,6 +165,7 @@ class AutonomousSMCBrain:
         ml_pred: CalibratedPrediction,
         news_state: NewsGuardState,
         open_position: LivePositionState | None = None,
+        allow_pyramiding: bool = True,
         allow_gemini: bool = True,
     ) -> AutonomousDecision:
         """Produce a guardrail-verified AutonomousDecision (flat or open-position)."""
@@ -224,25 +225,27 @@ class AutonomousSMCBrain:
                     final_action = str(gem["action"]).upper()
                     final_reason = str(gem.get("reason_th") or det_reason)[:140]
 
-            return AutonomousDecision(
-                symbol=symbol,
-                bar_time=smc_m15.bar_time,
-                action=final_action,
-                risk_pct=0.0,
-                risk_tier_label="MANAGE",
-                entry_ref=round(price, 4),
-                stop_loss=round(open_position.sl, 4),
-                take_profit=round(open_position.tp, 4),
-                rr_ratio=0.0,
-                prob_buy=ml_pred.prob_buy,
-                prob_sell=ml_pred.prob_sell,
-                prob_hold=ml_pred.prob_hold,
-                top_shap_summary=shap_str,
-                news_blackout=news_state.blackout_active,
-                news_reason=news_state.trigger_headline,
-                engine_used=engine_used,
-                reason_th=final_reason,
-            )
+            if final_action == "CLOSE" or not allow_pyramiding or open_position.r_multiple < 0.25 or news_state.blackout_active:
+                return AutonomousDecision(
+                    symbol=symbol,
+                    bar_time=smc_m15.bar_time,
+                    action=final_action,
+                    risk_pct=0.0,
+                    risk_tier_label="MANAGE",
+                    entry_ref=round(price, 4),
+                    stop_loss=round(open_position.sl, 4),
+                    take_profit=round(open_position.tp, 4),
+                    rr_ratio=0.0,
+                    prob_buy=ml_pred.prob_buy,
+                    prob_sell=ml_pred.prob_sell,
+                    prob_hold=ml_pred.prob_hold,
+                    top_shap_summary=shap_str,
+                    news_blackout=news_state.blackout_active,
+                    news_reason=news_state.trigger_headline,
+                    engine_used=engine_used,
+                    reason_th=final_reason,
+                )
+            # Safe Anti-Martingale Pyramiding: open position is healthy & profitable, allow checking same-side add-on!
 
         # --- CASE B: FLAT PORTFOLIO (Hard Blackout / Spread Guards FIRST — AI CANNOT OVERRIDE!) ---
         if news_state.blackout_active:
@@ -297,16 +300,20 @@ class AutonomousSMCBrain:
             cand_side = "SELL"
             dir_prob = ml_pred.prob_sell
 
+        # Never pyramid against an existing open position's direction
+        if open_position is not None and cand_side != open_position.side.upper():
+            cand_side = "SKIP"
+
         if cand_side == "SKIP":
             return AutonomousDecision(
                 symbol=symbol,
                 bar_time=smc_m15.bar_time,
-                action="SKIP",
+                action="HOLD" if open_position is not None else "SKIP",
                 risk_pct=0.0,
-                risk_tier_label="NONE",
+                risk_tier_label="MANAGE" if open_position is not None else "NONE",
                 entry_ref=round(price, 4),
-                stop_loss=0.0,
-                take_profit=0.0,
+                stop_loss=round(open_position.sl, 4) if open_position is not None else 0.0,
+                take_profit=round(open_position.tp, 4) if open_position is not None else 0.0,
                 rr_ratio=0.0,
                 prob_buy=ml_pred.prob_buy,
                 prob_sell=ml_pred.prob_sell,
@@ -315,7 +322,11 @@ class AutonomousSMCBrain:
                 news_blackout=False,
                 news_reason="",
                 engine_used="CALIBRATED_ML_SHAP",
-                reason_th=f"รอจังหวะชัด (ML BUY {ml_pred.prob_buy*100:.0f}% / SELL {ml_pred.prob_sell*100:.0f}% | H1={h1_bias:+d} BOS={st.bos_dir:+d})",
+                reason_th=(
+                    f"ถือต่อ ({open_position.r_multiple:+.2f}R) + รอจังหวะซ้อนไม้เพิ่ม"
+                    if open_position is not None
+                    else f"รอจังหวะชัด (ML BUY {ml_pred.prob_buy*100:.0f}% / SELL {ml_pred.prob_sell*100:.0f}% | H1={h1_bias:+d} BOS={st.bos_dir:+d})"
+                ),
             )
 
         # Dynamic Risk Tiering (0.25% Probe / 0.50% Normal / 1.00% High Conviction)

@@ -1,7 +1,12 @@
-; AuraQuant_SMC_AI_Prod v1.00 — XAUUSDm (Gold Spot) HARD DEMO LOCK Preset
+; AuraQuant_SMC_AI_Prod v1.10 — XAUUSDm (Unlimited Safe Pyramiding + Anti-Blowup Armor)
 ; Attach to XAUUSDm (or XAUUSDc) M15 chart in MT5 Demo account.
 InpHardDemoLock=true
 InpMagicNumber=202651
+InpMaxOpenPositions=0
+InpMaxTotalOpenRiskPct=3.00
+InpNoAveragingDown=true
+InpMinPyramidStepAtr=0.75
+InpMinMarginLevelPct=300.0
 InpRiskProbePct=0.25
 InpRiskNormalPct=0.50
 InpRiskHighPct=1.00

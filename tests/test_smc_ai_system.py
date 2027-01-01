@@ -151,10 +151,17 @@ def test_mql5_smc_ai_prod_all_5_pillars_static_audit():
     assert "InpCooldownMinutes       = 60" in src
     assert "InpHardDemoLock          = true" in src
     assert "ACCOUNT_TRADE_MODE_DEMO" in src
+    # Unlimited Safe Pyramiding + Anti-Blowup Portfolio Armor
+    assert "InpMaxOpenPositions      = 0" in src
+    assert "InpMaxTotalOpenRiskPct   = 3.00" in src
+    assert "InpNoAveragingDown       = true" in src
+    assert "InpMinMarginLevelPct     = 300.0" in src
+    assert "ComputePortfolioOpenRiskPct(" in src
+    assert "ManageAllPositionsBeAndTrail()" in src
     # Pillar 5: Dark Thai HUD + OB/FVG/BOS Zones + Mobile Push
     assert "RenderDarkThaiHud()" in src
     assert "DrawSmcZonesOnChart()" in src
     assert "SendNotification(" in src
 
-    assert re.search(r"InpHardDemoLock=true", xau) and re.search(r"InpMagicNumber=202651", xau)
-    assert re.search(r"InpHardDemoLock=true", btc) and re.search(r"InpMagicNumber=202652", btc)
+    assert re.search(r"InpHardDemoLock=true", xau) and re.search(r"InpMagicNumber=202651", xau) and re.search(r"InpMaxOpenPositions=0", xau)
+    assert re.search(r"InpHardDemoLock=true", btc) and re.search(r"InpMagicNumber=202652", btc) and re.search(r"InpMaxOpenPositions=0", btc)

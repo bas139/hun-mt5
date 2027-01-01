@@ -1,41 +1,45 @@
 //+------------------------------------------------------------------+
 //|                                      AuraQuant_SMC_AI_Prod.mq5   |
-//|  Autonomous SMC + Calibrated ML (TreeSHAP) + Live News EA        |
+//|  Autonomous SMC + Calibrated ML (TreeSHAP) + Live News EA v1.10  |
 //|  Supports BOTH XAUUSDm (Gold Spot) & BTCUSDm (separate presets)  |
 //|                                                                  |
-//|  5 Pillars Hard-Locked in Production Code:                       |
-//|   1. Non-Repainting MT5 Spot M5/M15/H1/D1 SMC (BOS/OB/Retest/FVG)|
-//|   2. Autonomous Flat (BUY/SELL/SKIP, 0.25/0.50/1.00% risk) &     |
-//|      Open-Position Management (HOLD / CLOSE before SL/TP)        |
-//|   3. Auto Breakeven (+1.0R) + ATR Trailing (+1.2R, 1.2x M15 ATR) |
-//|   4. Hard News Blackout (USD High +-30m / Med +-15m / Break 45m) |
-//|      + Spread/ATR>0.15 + 5-Layer Breakers + Hard Demo Lock 100%  |
-//|   5. Dark Thai HUD + Chart OB/FVG/BOS Zones + MT5 Mobile Push    |
+//|  UNLIMITED TRADES WITH ANTI-BLOWUP PORTFOLIO ARMOR:              |
+//|   - MaxOpenPositions = 0 (Unlimited safe pyramiding!)            |
+//|   - Hard Portfolio Open-Risk Cap <= 3.0% (BE-locked = 0% risk!)  |
+//|   - Strictly NO Averaging Down on losers (Zero Martingale)       |
+//|   - Hard Margin Level Floor >= 300% + Min Pyramid Step 0.75 ATR  |
+//|   - Hard News Blackout + Daily -3.0% Halt + 3-Loss 60m Cooldown  |
+//|   - Hard Demo Lock 100% + Dark Thai HUD + OB/FVG/BOS + Push      |
 //+------------------------------------------------------------------+
 #property copyright "AuraQuant MT5"
-#property version   "1.00"
+#property version   "1.10"
 #property strict
 
 #include <Trade\Trade.mqh>
 
-#define AQ_SMC_VERSION "SMC_AI_Prod_1.00"
+#define AQ_SMC_VERSION "SMC_AI_Prod_1.10"
 #define HUD_PREFIX     "AQ_SMCAI_HUD_"
 #define ZONE_PREFIX    "AQ_SMCAI_ZONE_"
 
-//--- Inputs: Hard Demo Lock & 5-Layer Breakers
-input group "=== 5-Layer Portfolio Armor & Hard Demo Lock ==="
+//--- Inputs: Unlimited Safe Pyramiding & Anti-Blowup Armor
+input group "=== Unlimited Trades + Anti-Blowup Portfolio Armor ==="
 input bool   InpHardDemoLock          = true;   // HARD DEMO LOCK: 100% block Live/Real accounts!
-input long   InpMagicNumber           = 202651; // Magic Number (202651=XAUUSDm | 202652=BTCUSDm)
+input long   InpMagicNumber           = 202652; // Magic Number (202651=XAUUSDm | 202652=BTCUSDm)
+input int    InpMaxOpenPositions      = 0;      // 0 = UNLIMITED trades (bounded by Open-Risk & Margin Armor!)
+input double InpMaxTotalOpenRiskPct   = 3.00;   // HARD Portfolio Open-Risk Cap % (BE-locked trades count as 0%!)
+input bool   InpNoAveragingDown       = true;   // Anti-Blowup: NEVER add to a losing/unprotected position!
+input double InpMinPyramidStepAtr     = 0.75;   // Min price distance from latest entry (x M15 ATR14)
+input double InpMinMarginLevelPct     = 300.0;  // Hard Margin Level Floor % (prevents Margin Call/Stop Out)
 input double InpRiskProbePct          = 0.25;   // Tier 1 (Probe / ลองเชิง) Risk %
 input double InpRiskNormalPct         = 0.50;   // Tier 2 (Normal / ปกติ) Risk %
 input double InpRiskHighPct           = 1.00;   // Tier 3 (High Conviction / มั่นใจสูง) Risk %
-input double InpMaxRiskCapPct         = 1.50;   // Hard Risk Cap per trade (% Equity, NEVER exceeded)
+input double InpMaxRiskCapPct         = 1.50;   // Hard Risk Cap per single trade (% Equity)
 input double InpMinRR                 = 1.50;   // Mandatory Minimum R:R (Hard SL + Hard TP)
 input double InpDefaultRR             = 1.80;   // Default Target R:R when native SMC computes TP
 input double InpDailyLossLimitPct     = 3.00;   // Daily Loss Breaker (-3.0% -> halt until next UTC day)
 input int    InpConsecLossLimit       = 3;      // Consecutive Losses Breaker (3 losses -> cooldown)
 input int    InpCooldownMinutes       = 60;     // Cooldown duration after 3 consec losses (minutes)
-input double InpMaxLotSize            = 2.00;   // Max Lot cap
+input double InpMaxLotSize            = 2.00;   // Max Lot cap per single order
 input double InpMaxRiskOvershootMult  = 1.25;   // Hard-reject if MinLot pushes risk > N x target
 
 //--- Inputs: Hard News Blackout & Spread Guard
@@ -45,9 +49,9 @@ input int    InpHighNewsWindowMin     = 30;     // USD High-Impact Blackout (+-3
 input int    InpMedNewsWindowMin      = 15;     // USD Medium-Impact Blackout (+-15 min)
 input double InpMaxSpreadAtrRatio     = 0.15;   // Block entry if Spread / M15 ATR14 > 0.15
 
-//--- Inputs: Breakeven & ATR Trailing Stop
+//--- Inputs: Breakeven & ATR Trailing Stop (Independent per Ticket)
 input group "=== Breakeven (+1.0R) & ATR Trailing (+1.2R) ==="
-input double InpBreakevenTriggerR     = 1.00;   // Lock Breakeven at +1.0R
+input double InpBreakevenTriggerR     = 1.00;   // Lock Breakeven at +1.0R (frees risk slot -> 0%!)
 input double InpBreakevenBufferR      = 0.05;   // Breakeven fee buffer (+0.05R)
 input double InpTrailTriggerR         = 1.20;   // Activate ATR Trailing Stop at +1.2R
 input double InpTrailM15AtrMult       = 1.20;   // Trailing distance = 1.2x M15 ATR14
@@ -69,6 +73,17 @@ input bool   InpDrawSmcZones          = true;   // Draw OB / FVG / BOS zones on 
 input bool   InpPushNotifyMobile      = true;   // Instant MT5 Mobile Push notifications
 input bool   InpLogEvents             = true;   // Structured Journal logging
 
+//--- Per-Ticket Tracking Struct (supports unlimited concurrent tickets)
+struct PosTrack
+{
+   ulong  ticket;
+   double initSlDist;
+   double peakFav;
+   bool   beLocked;
+   double riskPct;
+   string tierLabel;
+};
+
 //--- Indicator Handles
 CTrade   g_trade;
 int      g_hM5Ema20   = INVALID_HANDLE;
@@ -85,15 +100,9 @@ int      g_hD1Ema20   = INVALID_HANDLE;
 bool     g_isTester           = false;
 bool     g_isVisual           = false;
 datetime g_lastM15BarTime     = 0;
-datetime g_lastExitBarTime    = 0;
+datetime g_lastEntryBarTime   = 0;
 
-// Position tracking
-ulong    g_posTicket          = 0;
-double   g_posInitSlDist      = 0.0;
-double   g_posPeakFav         = 0.0;
-bool     g_posBeLocked        = false;
-double   g_posRiskPct         = 0.50;
-string   g_posTierLabel       = "NORMAL_050";
+PosTrack g_tracks[];
 
 // 5-Layer Breaker state
 long     g_dayKey             = -1;
@@ -195,9 +204,51 @@ double GetMinStopDist()
    return (double)req * pt;
 }
 
-bool HasOurPosition(ulong &outTicket)
+int FindTrackIndex(ulong tk)
 {
-   outTicket = 0;
+   int sz = ArraySize(g_tracks);
+   for(int i = 0; i < sz; i++)
+      if(g_tracks[i].ticket == tk) return i;
+   return -1;
+}
+
+int EnsureTrack(ulong tk, double initSlDist, double riskPct, const string tierLbl)
+{
+   int idx = FindTrackIndex(tk);
+   if(idx >= 0) return idx;
+   int sz = ArraySize(g_tracks);
+   ArrayResize(g_tracks, sz + 1);
+   g_tracks[sz].ticket     = tk;
+   g_tracks[sz].initSlDist = initSlDist;
+   g_tracks[sz].peakFav    = 0.0;
+   g_tracks[sz].beLocked   = false;
+   g_tracks[sz].riskPct    = riskPct;
+   g_tracks[sz].tierLabel  = tierLbl;
+   return sz;
+}
+
+void PruneClosedTracksAndNotify()
+{
+   int sz = ArraySize(g_tracks);
+   for(int i = sz - 1; i >= 0; i--)
+   {
+      ulong tk = g_tracks[i].ticket;
+      if(!PositionSelectByTicket(tk))
+      {
+         UpdateBreakersState();
+         NotifyMobile(StringFormat("ปิดไม้อัตโนมัติ (SL/TP) [%s #%I64u] | Equity: %.2f | แพ้ติด: %d",
+                                   _Symbol, tk, AccountInfoDouble(ACCOUNT_EQUITY), g_consecLosses));
+         // Swap-remove cleanly
+         int last = ArraySize(g_tracks) - 1;
+         if(i < last) g_tracks[i] = g_tracks[last];
+         ArrayResize(g_tracks, last);
+      }
+   }
+}
+
+int GetOurPositions(ulong &tickets[])
+{
+   ArrayResize(tickets, 0);
    for(int i = PositionsTotal() - 1; i >= 0; i--)
    {
       ulong tk = PositionGetTicket(i);
@@ -205,11 +256,76 @@ bool HasOurPosition(ulong &outTicket)
       if(PositionGetString(POSITION_SYMBOL) == _Symbol &&
          PositionGetInteger(POSITION_MAGIC) == InpMagicNumber)
       {
-         outTicket = tk;
-         return true;
+         int sz = ArraySize(tickets);
+         ArrayResize(tickets, sz + 1);
+         tickets[sz] = tk;
       }
    }
-   return false;
+   return ArraySize(tickets);
+}
+
+//+------------------------------------------------------------------+
+//| Portfolio Open-Risk & Anti-Averaging-Down Calculator             |
+//|   * Positions with SL already at/past Breakeven = 0.00% risk!    |
+//|   * Unprotected losing positions block pyramiding (No Averaging) |
+//+------------------------------------------------------------------+
+double ComputePortfolioOpenRiskPct(int newDir, bool &outHasUnprotectedLoser, bool &outHasOppositeDir, double &outMinEntryDist)
+{
+   outHasUnprotectedLoser = false;
+   outHasOppositeDir      = false;
+   outMinEntryDist        = 1e12;
+
+   double equity   = AccountInfoDouble(ACCOUNT_EQUITY);
+   double tickSize = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
+   double tickVal  = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_VALUE);
+   if(equity <= 0.0 || tickSize <= 0.0 || tickVal <= 0.0) return 100.0;
+
+   double curPx = (newDir > 0) ? SymbolInfoDouble(_Symbol, SYMBOL_ASK) : SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double totalRiskMoney = 0.0;
+
+   ulong tks[];
+   int cnt = GetOurPositions(tks);
+   for(int i = 0; i < cnt; i++)
+   {
+      if(!PositionSelectByTicket(tks[i])) continue;
+      int dir       = (PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY) ? 1 : -1;
+      double openPx = PositionGetDouble(POSITION_PRICE_OPEN);
+      double curSl  = PositionGetDouble(POSITION_SL);
+      double vol    = PositionGetDouble(POSITION_VOLUME);
+      double pnl    = PositionGetDouble(POSITION_PROFIT);
+
+      if(newDir != 0 && dir != newDir)
+         outHasOppositeDir = true;
+
+      double distFromCur = MathAbs(curPx - openPx);
+      if(distFromCur < outMinEntryDist)
+         outMinEntryDist = distFromCur;
+
+      // Remaining downside from Open to current SL (if SL locked at/beyond Open => 0.0!)
+      double exposedDist = 0.0;
+      bool slProtected = false;
+      if(curSl <= 0.0)
+      {
+         exposedDist = MathMax(g_lastM15Atr * 2.0, SymbolInfoDouble(_Symbol, SYMBOL_POINT) * 200.0);
+      }
+      else if(dir > 0)
+      {
+         if(curSl >= openPx) slProtected = true;
+         else exposedDist = openPx - curSl;
+      }
+      else
+      {
+         if(curSl <= openPx) slProtected = true;
+         else exposedDist = curSl - openPx;
+      }
+
+      if(!slProtected && pnl < 0.0)
+         outHasUnprotectedLoser = true;
+
+      if(exposedDist > 0.0)
+         totalRiskMoney += vol * (exposedDist / tickSize) * tickVal;
+   }
+   return (totalRiskMoney / equity) * 100.0;
 }
 
 //+------------------------------------------------------------------+
@@ -218,15 +334,11 @@ bool HasOurPosition(ulong &outTicket)
 bool CheckHardNewsBlackout(string &outReason)
 {
    outReason = "ปกติ (ไม่มีข่าวแรง)";
-
-   // A. Breaking News 45-min blackout from Python Live News Guard
    if(g_aiSig.fresh && g_aiSig.news_blackout)
    {
       outReason = "ข่าวด่วน 45น.: " + StringSubstr(g_aiSig.news_reason, 0, 42);
       return true;
    }
-
-   // B. Native MT5 Economic Calendar USD (High +-30m / Medium +-15m)
    if(!InpEnableUsdCalendar || g_isTester) return false;
 
    datetime nowSrv = TimeCurrent();
@@ -241,7 +353,6 @@ bool CheckHardNewsBlackout(string &outReason)
       MqlCalendarEvent ev;
       if(!CalendarEventById(vals[i].event_id, ev)) continue;
       long diffSec = MathAbs((long)vals[i].time - (long)nowSrv);
-
       if(ev.importance == CALENDAR_IMPORTANCE_HIGH && diffSec <= InpHighNewsWindowMin * 60)
       {
          outReason = StringFormat("ข่าว USD HIGH (+-%dm): %s", InpHighNewsWindowMin, StringSubstr(ev.name, 0, 32));
@@ -280,14 +391,13 @@ void UpdateBreakersState()
       if(!g_dailyAlertSent)
       {
          g_dailyAlertSent = true;
-         string msg = StringFormat("BREAKER [%s]: ขาดทุนรายวันถึง -%.2f%% (ลิมิต -%.1f%%) หยุดเทรดถึงวันใหม่!",
+         string msg = StringFormat("BREAKER [%s]: ขาดทุนรายวันถึง -%.2f%% (ลิมิต -%.1f%%) หยุดเปิดไม้ใหม่ถึงวันใหม่!",
                                    _Symbol, dailyDropPct, InpDailyLossLimitPct);
          Print(msg);
          NotifyMobile(msg);
       }
    }
 
-   // Sync consecutive losses from broker deal history
    datetime nowSrv = TimeCurrent();
    datetime fromT = nowSrv - 86400 * 14;
    if(fromT < 0) fromT = 0;
@@ -313,10 +423,7 @@ void UpdateBreakersState()
          if(streak == 0) lastLossTime = (datetime)HistoryDealGetInteger(dl, DEAL_TIME);
          streak++;
       }
-      else
-      {
-         break;
-      }
+      else break;
    }
    g_consecLosses = streak;
 
@@ -345,7 +452,7 @@ void UpdateBreakersState()
 void ComputeClosedBarSmcM15()
 {
    MqlRates r[];
-   ArraySetAsSeries(r, false); // chronological: 0..copied-1, ALL strictly closed bars (startPos=1)
+   ArraySetAsSeries(r, false);
    int copied = CopyRates(_Symbol, PERIOD_M15, 1, 140, r);
    if(copied < 40) return;
 
@@ -368,7 +475,6 @@ void ComputeClosedBarSmcM15()
       double a = MathMax(atrBuf[t], SymbolInfoDouble(_Symbol, SYMBOL_POINT) * 10.0);
       double o = r[t].open, h = r[t].high, l = r[t].low, c = r[t].close;
 
-      // Strictly confirmed fractal pivot at p = t - k
       int p = t - k;
       if(p >= k)
       {
@@ -383,7 +489,6 @@ void ComputeClosedBarSmcM15()
          if(isMin) { lastSl = r[p].low;  lastSlIdx = p; slBroken = false; }
       }
 
-      // BOS + OB creation
       if(!shBroken && lastSh > 0.0 && c > lastSh)
       {
          shBroken = true;
@@ -392,9 +497,7 @@ void ComputeClosedBarSmcM15()
          int obF = MathMax(0, t - 1);
          for(int j = t - 1; j >= sLo; j--)
             if(r[j].close < r[j].open) { obF = j; break; }
-         obD = 1;
-         obLo = r[obF].low;
-         obHi = MathMax(r[obF].open, r[obF].close);
+         obD = 1; obLo = r[obF].low; obHi = MathMax(r[obF].open, r[obF].close);
          if(obHi <= obLo) obHi = r[obF].high;
          obT = r[obF].time; obIdx = obF; obTouched = false;
       }
@@ -406,14 +509,11 @@ void ComputeClosedBarSmcM15()
          int obF = MathMax(0, t - 1);
          for(int j = t - 1; j >= sLo; j--)
             if(r[j].close > r[j].open) { obF = j; break; }
-         obD = -1;
-         obLo = MathMin(r[obF].open, r[obF].close);
-         obHi = r[obF].high;
+         obD = -1; obLo = MathMin(r[obF].open, r[obF].close); obHi = r[obF].high;
          if(obHi <= obLo) obLo = r[obF].low;
          obT = r[obF].time; obIdx = obF; obTouched = false;
       }
 
-      // OB Retest / Confirm / Invalidation
       obRet = false; obConf = false;
       if(obD != 0)
       {
@@ -438,7 +538,6 @@ void ComputeClosedBarSmcM15()
          }
       }
 
-      // Live 3-bar closed FVG
       if(t >= 2)
       {
          double gapUp = l - r[t - 2].high;
@@ -528,7 +627,7 @@ void ReadAiBridgeSignal()
 }
 
 //+------------------------------------------------------------------+
-//| 5. Lot Sizing, Order Execution, BE (+1.0R) & ATR Trail (+1.2R)   |
+//| 5. Multi-Position BE (+1.0R), Trail (+1.2R), Close & Execution   |
 //+------------------------------------------------------------------+
 double ComputeCappedLot(double slDist, double reqRiskPct, double &outActualRiskPct, bool &outRejected)
 {
@@ -564,107 +663,135 @@ double ComputeCappedLot(double slDist, double reqRiskPct, double &outActualRiskP
    return lot;
 }
 
-bool CloseOurPosition(ulong tk, const string reason)
+void CloseAllOurPositions(const string reason)
 {
-   if(!PositionSelectByTicket(tk)) return true;
-   double pnl = PositionGetDouble(POSITION_PROFIT);
-   double openPx = PositionGetDouble(POSITION_PRICE_OPEN);
-   double curPx  = PositionGetDouble(POSITION_PRICE_CURRENT);
-   int dir = (PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY) ? 1 : -1;
-   double rVal = (g_posInitSlDist > 0.0) ? (((dir > 0) ? (curPx - openPx) : (openPx - curPx)) / g_posInitSlDist) : 0.0;
+   ulong tks[];
+   int cnt = GetOurPositions(tks);
+   double totalPnl = 0.0;
+   int closedCnt = 0;
 
-   for(int attempt = 1; attempt <= 2; attempt++)
+   for(int i = 0; i < cnt; i++)
    {
-      if(!PositionSelectByTicket(tk)) return true;
-      if(g_trade.PositionClose(tk))
+      ulong tk = tks[i];
+      if(!PositionSelectByTicket(tk)) continue;
+      double pnl = PositionGetDouble(POSITION_PROFIT);
+      for(int attempt = 1; attempt <= 2; attempt++)
       {
-         g_lastExitBarTime = iTime(_Symbol, PERIOD_M15, 0);
-         g_posTicket = 0; g_posInitSlDist = 0.0; g_posPeakFav = 0.0; g_posBeLocked = false;
-         string msg = StringFormat("ปิดไม้ [%s #%I64u] %s | PnL: %+.2f (%+.2fR)", _Symbol, tk, reason, pnl, rVal);
-         if(InpLogEvents) Print(msg);
-         NotifyMobile(msg);
-         UpdateBreakersState();
-         return true;
+         if(!PositionSelectByTicket(tk)) break;
+         if(g_trade.PositionClose(tk))
+         {
+            totalPnl += pnl;
+            closedCnt++;
+            int ti = FindTrackIndex(tk);
+            if(ti >= 0)
+            {
+               int last = ArraySize(g_tracks) - 1;
+               if(ti < last) g_tracks[ti] = g_tracks[last];
+               ArrayResize(g_tracks, last);
+            }
+            break;
+         }
+         if(!g_isTester) Sleep(150);
       }
-      if(!g_isTester) Sleep(150);
    }
-   return false;
+   if(closedCnt > 0)
+   {
+      string msg = StringFormat("ปิดทั้งหมด %d ไม้ [%s] %s | Total PnL: %+.2f", closedCnt, _Symbol, reason, totalPnl);
+      if(InpLogEvents) Print(msg);
+      NotifyMobile(msg);
+      UpdateBreakersState();
+   }
 }
 
-void ManageBreakevenAndTrailing(ulong tk)
+void ManageAllPositionsBeAndTrail()
 {
-   if(!PositionSelectByTicket(tk)) return;
-   int dir       = (PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY) ? 1 : -1;
-   double openPx = PositionGetDouble(POSITION_PRICE_OPEN);
-   double curSl  = PositionGetDouble(POSITION_SL);
-   double curTp  = PositionGetDouble(POSITION_TP);
+   ulong tks[];
+   int cnt = GetOurPositions(tks);
+   if(cnt == 0) return;
+
    double bid    = SymbolInfoDouble(_Symbol, SYMBOL_BID);
    double ask    = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
    int digits    = (int)SymbolInfoInteger(_Symbol, SYMBOL_DIGITS);
    double pt     = SymbolInfoDouble(_Symbol, SYMBOL_POINT);
    double minStp = GetMinStopDist();
-
-   if(g_posTicket != tk || g_posInitSlDist <= 0.0)
-   {
-      g_posTicket = tk;
-      g_posInitSlDist = (curSl > 0.0) ? MathAbs(openPx - curSl) : MathMax(g_lastM15Atr * 1.5, pt * 100.0);
-      g_posPeakFav = 0.0;
-      g_posBeLocked = false;
-   }
-
-   double fav = (dir > 0) ? (bid - openPx) : (openPx - ask);
-   if(fav > g_posPeakFav) g_posPeakFav = fav;
-   double rPeak = (g_posInitSlDist > 0.0) ? (g_posPeakFav / g_posInitSlDist) : 0.0;
-
-   double targetSl = curSl;
-   bool triggerBeMsg = false;
-
-   // Layer 3A: Breakeven Lock at +1.0R
-   if(!g_posBeLocked && rPeak >= InpBreakevenTriggerR)
-   {
-      double bePx = (dir > 0) ? (openPx + InpBreakevenBufferR * g_posInitSlDist)
-                              : (openPx - InpBreakevenBufferR * g_posInitSlDist);
-      if((dir > 0 && bePx > targetSl && bePx < bid - minStp) ||
-         (dir < 0 && (targetSl <= 0.0 || bePx < targetSl) && bePx > ask + minStp))
-      {
-         targetSl = bePx;
-         triggerBeMsg = true;
-      }
-   }
-
-   // Layer 3B: ATR Trailing Stop at +1.2R (1.2x M15 ATR14)
    double m15Atr = g_lastM15Atr;
    if(m15Atr <= 0.0) ReadBuf(g_hM15Atr14, 1, m15Atr);
-   if(rPeak >= InpTrailTriggerR && m15Atr > 0.0)
-   {
-      double trPx = (dir > 0) ? (bid - InpTrailM15AtrMult * m15Atr)
-                              : (ask + InpTrailM15AtrMult * m15Atr);
-      if((dir > 0 && trPx > targetSl && trPx < bid - minStp) ||
-         (dir < 0 && (targetSl <= 0.0 || trPx < targetSl) && trPx > ask + minStp))
-      {
-         targetSl = trPx;
-      }
-   }
 
-   double normSl = NormalizeDouble(targetSl, digits);
-   bool improved = (dir > 0) ? (normSl > curSl + pt) : (curSl <= 0.0 || normSl < curSl - pt);
-   if(improved && g_trade.PositionModify(tk, normSl, curTp))
+   for(int i = 0; i < cnt; i++)
    {
-      if(triggerBeMsg)
+      ulong tk = tks[i];
+      if(!PositionSelectByTicket(tk)) continue;
+
+      int dir       = (PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY) ? 1 : -1;
+      double openPx = PositionGetDouble(POSITION_PRICE_OPEN);
+      double curSl  = PositionGetDouble(POSITION_SL);
+      double curTp  = PositionGetDouble(POSITION_TP);
+
+      double fallbackSl = (curSl > 0.0) ? MathAbs(openPx - curSl) : MathMax(m15Atr * 1.5, pt * 100.0);
+      int idx = EnsureTrack(tk, fallbackSl, InpRiskNormalPct, "RECOVERED");
+
+      double fav = (dir > 0) ? (bid - openPx) : (openPx - ask);
+      if(fav > g_tracks[idx].peakFav) g_tracks[idx].peakFav = fav;
+      double rPeak = (g_tracks[idx].initSlDist > 0.0) ? (g_tracks[idx].peakFav / g_tracks[idx].initSlDist) : 0.0;
+
+      double targetSl = curSl;
+      bool triggerBeMsg = false;
+
+      // Independent Breakeven Lock at +1.0R -> reduces this ticket's open risk to 0.0%!
+      if(!g_tracks[idx].beLocked && rPeak >= InpBreakevenTriggerR)
       {
-         g_posBeLocked = true;
-         string msg = StringFormat("ล็อกกันทุน +1.0R [%s #%I64u] SL -> %.2f", _Symbol, tk, normSl);
-         if(InpLogEvents) Print(msg);
-         NotifyMobile(msg);
+         double bePx = (dir > 0) ? (openPx + InpBreakevenBufferR * g_tracks[idx].initSlDist)
+                                 : (openPx - InpBreakevenBufferR * g_tracks[idx].initSlDist);
+         if((dir > 0 && bePx > targetSl && bePx < bid - minStp) ||
+            (dir < 0 && (targetSl <= 0.0 || bePx < targetSl) && bePx > ask + minStp))
+         {
+            targetSl = bePx;
+            triggerBeMsg = true;
+         }
+      }
+
+      // Independent ATR Trailing Stop at +1.2R (1.2x M15 ATR14)
+      if(rPeak >= InpTrailTriggerR && m15Atr > 0.0)
+      {
+         double trPx = (dir > 0) ? (bid - InpTrailM15AtrMult * m15Atr)
+                                 : (ask + InpTrailM15AtrMult * m15Atr);
+         if((dir > 0 && trPx > targetSl && trPx < bid - minStp) ||
+            (dir < 0 && (targetSl <= 0.0 || trPx < targetSl) && trPx > ask + minStp))
+         {
+            targetSl = trPx;
+         }
+      }
+
+      double normSl = NormalizeDouble(targetSl, digits);
+      bool improved = (dir > 0) ? (normSl > curSl + pt) : (curSl <= 0.0 || normSl < curSl - pt);
+      if(improved && g_trade.PositionModify(tk, normSl, curTp))
+      {
+         if(triggerBeMsg)
+         {
+            g_tracks[idx].beLocked = true;
+            string msg = StringFormat("ล็อกกันทุน +1.0R [%s #%I64u] SL->%.2f (เปิดโควตาเสี่ยง 0%% พร้อมซ้อนไม้ต่อ!)",
+                                      _Symbol, tk, normSl);
+            if(InpLogEvents) Print(msg);
+            NotifyMobile(msg);
+         }
       }
    }
 }
 
-bool ExecuteHardGuardedOrder(int dir, double slPx, double tpPx, double reqRiskPct, const string tierLbl)
+bool ExecuteHardGuardedOrder(int dir, double slPx, double tpPx, double reqRiskPct, const string tierLbl, datetime curBarT)
 {
    if(!IsDemoAccountEnforced()) return false;
-   ulong exist = 0;
-   if(HasOurPosition(exist)) return false;
+   // Max 1 new entry per closed M15 bar to prevent duplicate bursts at identical price
+   if(g_lastEntryBarTime == curBarT) return false;
+
+   ulong tks[];
+   int openCnt = GetOurPositions(tks);
+   if(InpMaxOpenPositions > 0 && openCnt >= InpMaxOpenPositions)
+   {
+      g_hudAiAction = "SKIP";
+      g_hudAiReason = StringFormat("ครบโควตาสูงสุด %d ไม้แล้ว", InpMaxOpenPositions);
+      return false;
+   }
 
    double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
    double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
@@ -673,7 +800,7 @@ bool ExecuteHardGuardedOrder(int dir, double slPx, double tpPx, double reqRiskPc
    if(m15Atr <= 0.0) ReadBuf(g_hM15Atr14, 1, m15Atr);
    if(m15Atr <= 0.0) return false;
 
-   // Hard Spread / ATR > 0.15 Gate
+   // Anti-Blowup Gate A: Spread/ATR > 0.15
    if((spread / m15Atr) > InpMaxSpreadAtrRatio)
    {
       g_hudAiAction = "SKIP";
@@ -681,13 +808,56 @@ bool ExecuteHardGuardedOrder(int dir, double slPx, double tpPx, double reqRiskPc
       return false;
    }
 
+   // Anti-Blowup Gate B: Portfolio Open-Risk Cap + No Averaging Down + Min Pyramid Step + Margin Floor
+   bool hasUnprotLoser = false, hasOppDir = false;
+   double minEntryDist = 1e12;
+   double curOpenRiskPct = ComputePortfolioOpenRiskPct(dir, hasUnprotLoser, hasOppDir, minEntryDist);
+
+   if(hasOppDir)
+   {
+      g_hudAiAction = "SKIP";
+      g_hudAiReason = "กันพอร์ตแตก: ห้ามเปิดสวนทางไม้เดิมที่ถืออยู่";
+      return false;
+   }
+   if(InpNoAveragingDown && hasUnprotLoser)
+   {
+      g_hudAiAction = "SKIP";
+      g_hudAiReason = "กันพอร์ตแตก: ห้ามถัวไม้แพ้ (รอไม้เดิมล็อกกันทุน +1R ก่อน)";
+      return false;
+   }
+   if(openCnt > 0 && InpMinPyramidStepAtr > 0.0 && minEntryDist < InpMinPyramidStepAtr * m15Atr)
+   {
+      g_hudAiAction = "SKIP";
+      g_hudAiReason = StringFormat("ระยะซ้อนไม้ชิดเกินไป (< %.2fx ATR)", InpMinPyramidStepAtr);
+      return false;
+   }
+
+   double marginUsed = AccountInfoDouble(ACCOUNT_MARGIN);
+   double marginLvl  = AccountInfoDouble(ACCOUNT_MARGIN_LEVEL);
+   if(marginUsed > 0.0 && marginLvl > 0.0 && marginLvl < InpMinMarginLevelPct)
+   {
+      g_hudAiAction = "SKIP";
+      g_hudAiReason = StringFormat("กันพอร์ตแตก: Margin Level %.0f%% < %.0f%%", marginLvl, InpMinMarginLevelPct);
+      return false;
+   }
+
+   double allowedRisk = MathMin(reqRiskPct, InpMaxRiskCapPct);
+   double remainingBudget = InpMaxTotalOpenRiskPct - curOpenRiskPct;
+   if(remainingBudget < 0.20)
+   {
+      g_hudAiAction = "SKIP";
+      g_hudAiReason = StringFormat("กันพอร์ตแตก: Open Risk เต็ม %.2f%%/%.1f%% (รอ BE ล็อกก่อน)", curOpenRiskPct, InpMaxTotalOpenRiskPct);
+      return false;
+   }
+   if(allowedRisk > remainingBudget)
+      allowedRisk = remainingBudget;
+
    double entryPx = (dir > 0) ? ask : bid;
    double slDist  = (dir > 0) ? (entryPx - slPx) : (slPx - entryPx);
    double tpDist  = (dir > 0) ? (tpPx - entryPx) : (entryPx - tpPx);
    double minStp  = GetMinStopDist();
-
    if(slDist <= minStp || tpDist <= minStp) return false;
-   // Mandatory R:R >= 1.50
+
    if((tpDist / slDist) < InpMinRR - 0.01)
    {
       tpDist = slDist * MathMax(InpMinRR, InpDefaultRR);
@@ -696,7 +866,7 @@ bool ExecuteHardGuardedOrder(int dir, double slPx, double tpPx, double reqRiskPc
 
    double actualRisk = 0.0;
    bool rejected = false;
-   double lot = ComputeCappedLot(slDist, reqRiskPct, actualRisk, rejected);
+   double lot = ComputeCappedLot(slDist, allowedRisk, actualRisk, rejected);
    if(rejected || lot <= 0.0)
    {
       g_hudAiAction = "SKIP";
@@ -707,29 +877,27 @@ bool ExecuteHardGuardedOrder(int dir, double slPx, double tpPx, double reqRiskPc
    int digits = (int)SymbolInfoInteger(_Symbol, SYMBOL_DIGITS);
    double nSl = NormalizeDouble(slPx, digits);
    double nTp = NormalizeDouble(tpPx, digits);
-   string cmt = StringFormat("AQ_SMCAI_%s_%s", (dir > 0 ? "BUY" : "SELL"), tierLbl);
+   string cmt = StringFormat("AQ_SMCAI_%s_%s_#%d", (dir > 0 ? "BUY" : "SELL"), tierLbl, openCnt + 1);
 
-   for(int attempt = 1; attempt <= 2; attempt++)
+   bool ok = (dir > 0) ? g_trade.Buy(lot, _Symbol, 0.0, nSl, nTp, cmt)
+                       : g_trade.Sell(lot, _Symbol, 0.0, nSl, nTp, cmt);
+   if(ok)
    {
-      if(HasOurPosition(exist)) return true; // Zero double-entry
-      bool ok = (dir > 0) ? g_trade.Buy(lot, _Symbol, 0.0, nSl, nTp, cmt)
-                          : g_trade.Sell(lot, _Symbol, 0.0, nSl, nTp, cmt);
-      if(ok && HasOurPosition(exist))
+      g_lastEntryBarTime = curBarT;
+      ulong newTk = g_trade.ResultOrder();
+      ulong postTks[];
+      int postCnt = GetOurPositions(postTks);
+      if(postCnt > 0)
       {
-         g_posTicket     = exist;
-         g_posInitSlDist = slDist;
-         g_posPeakFav    = 0.0;
-         g_posBeLocked   = false;
-         g_posRiskPct    = actualRisk;
-         g_posTierLabel  = tierLbl;
-         string msg = StringFormat("เปิดไม้ %s [%s #%I64u] %.2f lot @%.2f SL=%.2f TP=%.2f (R:R 1:%.2f | Risk %.2f%% %s)",
-                                   (dir > 0 ? "BUY" : "SELL"), _Symbol, exist, lot, entryPx, nSl, nTp,
-                                   tpDist / slDist, actualRisk, tierLbl);
-         if(InpLogEvents) Print(msg);
-         NotifyMobile(msg);
-         return true;
+         ulong trackTk = (newTk > 0 && PositionSelectByTicket(newTk)) ? newTk : postTks[0];
+         EnsureTrack(trackTk, slDist, actualRisk, tierLbl);
       }
-      if(!g_isTester) Sleep(150);
+      string msg = StringFormat("เปิดไม้ #%d %s [%s] %.2f lot @%.2f SL=%.2f TP=%.2f (Risk %.2f%% | OpenRisk %.2f%%/%.1f%%)",
+                                postCnt, (dir > 0 ? "BUY" : "SELL"), _Symbol, lot, entryPx, nSl, nTp,
+                                actualRisk, curOpenRiskPct + actualRisk, InpMaxTotalOpenRiskPct);
+      if(InpLogEvents) Print(msg);
+      NotifyMobile(msg);
+      return true;
    }
    return false;
 }
@@ -742,9 +910,7 @@ void DrawSmcZonesOnChart()
    if(!InpDrawSmcZones || (g_isTester && !g_isVisual)) return;
    datetime nowT = iTime(_Symbol, PERIOD_M15, 0) + 900 * 12;
 
-   // Order Block Zone
-   string obBox = ZONE_PREFIX + "OB_BOX";
-   string obLbl = ZONE_PREFIX + "OB_TXT";
+   string obBox = ZONE_PREFIX + "OB_BOX", obLbl = ZONE_PREFIX + "OB_TXT";
    if(g_obDir != 0 && g_obTime > 0 && g_obHigh > g_obLow)
    {
       color col = (g_obDir > 0) ? C'16,185,129' : C'239,68,68';
@@ -753,7 +919,6 @@ void DrawSmcZonesOnChart()
       ObjectSetInteger(0, obBox, OBJPROP_COLOR, col);
       ObjectSetInteger(0, obBox, OBJPROP_FILL, true);
       ObjectSetInteger(0, obBox, OBJPROP_BACK, true);
-      ObjectSetInteger(0, obBox, OBJPROP_WIDTH, 1);
 
       ObjectDelete(0, obLbl);
       ObjectCreate(0, obLbl, OBJ_TEXT, 0, g_obTime, g_obHigh);
@@ -763,9 +928,7 @@ void DrawSmcZonesOnChart()
    }
    else { ObjectDelete(0, obBox); ObjectDelete(0, obLbl); }
 
-   // Live FVG Zone
-   string fvgBox = ZONE_PREFIX + "FVG_BOX";
-   string fvgLbl = ZONE_PREFIX + "FVG_TXT";
+   string fvgBox = ZONE_PREFIX + "FVG_BOX", fvgLbl = ZONE_PREFIX + "FVG_TXT";
    if(g_fvgDir != 0 && g_fvgTime > 0 && g_fvgHigh > g_fvgLow)
    {
       color col = (g_fvgDir > 0) ? C'56,189,248' : C'245,158,11';
@@ -784,9 +947,7 @@ void DrawSmcZonesOnChart()
    }
    else { ObjectDelete(0, fvgBox); ObjectDelete(0, fvgLbl); }
 
-   // BOS Line
-   string bosLine = ZONE_PREFIX + "BOS_LINE";
-   string bosLbl  = ZONE_PREFIX + "BOS_TXT";
+   string bosLine = ZONE_PREFIX + "BOS_LINE", bosLbl = ZONE_PREFIX + "BOS_TXT";
    if(g_bosDir != 0 && g_bosTime > 0 && g_bosLevel > 0.0)
    {
       color col = (g_bosDir > 0) ? C'34,197,94' : C'248,113,113';
@@ -834,7 +995,7 @@ void RenderDarkThaiHud()
       ObjectSetInteger(0, bg, OBJPROP_CORNER, CORNER_LEFT_UPPER);
       ObjectSetInteger(0, bg, OBJPROP_XDISTANCE, 12);
       ObjectSetInteger(0, bg, OBJPROP_YDISTANCE, 18);
-      ObjectSetInteger(0, bg, OBJPROP_XSIZE, 470);
+      ObjectSetInteger(0, bg, OBJPROP_XSIZE, 490);
       ObjectSetInteger(0, bg, OBJPROP_YSIZE, 206);
       ObjectSetInteger(0, bg, OBJPROP_BGCOLOR, C'15,23,42');
       ObjectSetInteger(0, bg, OBJPROP_BORDER_TYPE, BORDER_FLAT);
@@ -851,6 +1012,21 @@ void RenderDarkThaiHud()
    double dayPct = (g_dayStartEquity > 0.0) ? ((eq - g_dayStartEquity) / g_dayStartEquity * 100.0) : 0.0;
    bool inCd = (TimeCurrent() < g_cooldownUntil);
 
+   bool dummyL=false, dummyO=false; double dummyD=0.0;
+   double openRiskPct = ComputePortfolioOpenRiskPct(0, dummyL, dummyO, dummyD);
+
+   ulong tks[];
+   int openCnt = GetOurPositions(tks);
+   double totalFloat = 0.0;
+   int beCnt = 0;
+   for(int i = 0; i < openCnt; i++)
+   {
+      if(PositionSelectByTicket(tks[i]))
+         totalFloat += PositionGetDouble(POSITION_PROFIT);
+      int ti = FindTrackIndex(tks[i]);
+      if(ti >= 0 && g_tracks[ti].beLocked) beCnt++;
+   }
+
    string smcStr = StringFormat("SMC(M15): BOS=%s | OB=%s%s | FVG=%s",
                                 (g_bosDir > 0 ? "UP" : (g_bosDir < 0 ? "DN" : "-")),
                                 (g_obDir  > 0 ? "BULL" : (g_obDir < 0 ? "BEAR" : "-")),
@@ -863,27 +1039,16 @@ void RenderDarkThaiHud()
                                  StringSubstr(g_aiSig.top_shap, 0, 34))
                   : "ML Brain: ออฟไลน์ (โหมด Native Closed-Bar SMC)";
 
-   string brkStr = StringFormat("เกราะ 5 ชั้น: วันนี้ %+.2f%% (ลิมิต -%.1f%%) | แพ้ติด %d/%d%s",
-                                dayPct, InpDailyLossLimitPct, g_consecLosses, InpConsecLossLimit,
-                                (g_dailyHalted ? " [HALT]" : (inCd ? " [COOLDOWN]" : " [OK]")));
+   string brkStr = StringFormat("เกราะกันแตก: วันนี้ %+.2f%% (-%.1f%%) | OpenRisk %.2f%%/%.1f%% | แพ้ติด %d/%d%s",
+                                dayPct, InpDailyLossLimitPct, openRiskPct, InpMaxTotalOpenRiskPct,
+                                g_consecLosses, InpConsecLossLimit,
+                                (g_dailyHalted ? " [HALT]" : (inCd ? " [CD]" : " [OK]")));
 
-   ulong tk = 0;
-   string posStr = "ออเดอร์: ว่าง (0/1 ไม้) | BE +1.0R / Trail +1.2R (1.2x M15 ATR)";
-   color  posCol = C'148,163,184';
-   if(HasOurPosition(tk) && PositionSelectByTicket(tk))
-   {
-      int dir = (PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY) ? 1 : -1;
-      double pnl = PositionGetDouble(POSITION_PROFIT);
-      double rNow = (g_posInitSlDist > 0.0)
-                    ? (((dir > 0) ? (PositionGetDouble(POSITION_PRICE_CURRENT) - PositionGetDouble(POSITION_PRICE_OPEN))
-                                  : (PositionGetDouble(POSITION_PRICE_OPEN) - PositionGetDouble(POSITION_PRICE_CURRENT))) / g_posInitSlDist)
-                    : 0.0;
-      posStr = StringFormat("ถือไม้ %s [%s %.2f%%] %.2f lot | PnL: %+.2f (%+.2fR) %s",
-                            (dir > 0 ? "BUY" : "SELL"), g_posTierLabel, g_posRiskPct,
-                            PositionGetDouble(POSITION_VOLUME), pnl, rNow,
-                            (g_posBeLocked ? "[BE LOCKED]" : ""));
-      posCol = (pnl >= 0.0) ? C'74,222,128' : C'248,113,113';
-   }
+   string capStr = (InpMaxOpenPositions == 0) ? "ไม่จำกัด(ซ้อนเมื่อปลอดภัย)" : IntegerToString(InpMaxOpenPositions);
+   string posStr = (openCnt > 0)
+                   ? StringFormat("ถืออยู่ %d ไม้ (BEล็อกแล้ว %d) | Float PnL: %+.2f | โควตา: %s", openCnt, beCnt, totalFloat, capStr)
+                   : StringFormat("ออเดอร์: ว่าง (0 ไม้ | โควตา: %s) | ห้ามถัวแพ้ 100%%", capStr);
+   color posCol = (openCnt == 0) ? C'148,163,184' : ((totalFloat >= 0.0) ? C'74,222,128' : C'248,113,113');
 
    SetHudRow(0, StringFormat("AuraQuant %s | %s | %s", AQ_SMC_VERSION, _Symbol, (InpHardDemoLock ? "HARD DEMO LOCK" : "UNLOCKED")), C'56,189,248', 9, true);
    SetHudRow(1, StringFormat("Spot: %.2f | Spread/ATR: %.3f (Max %.2f) | %s", bid, spRatio, InpMaxSpreadAtrRatio, g_hudBiasText), C'226,232,240', 8);
@@ -914,7 +1079,6 @@ int OnInit()
    g_isTester = (bool)MQLInfoInteger(MQL_TESTER);
    g_isVisual = (bool)MQLInfoInteger(MQL_VISUAL_MODE);
 
-   // Layer 5: HARD DEMO LOCK (100% separated from Real/Live accounts!)
    if(!IsDemoAccountEnforced())
    {
       string msg = "HARD DEMO LOCK: บล็อกการทำงานบนบัญชีจริง 100%! กรุณาสลับไปใช้บัญชี Demo เท่านั้น";
@@ -946,6 +1110,7 @@ int OnInit()
       return INIT_FAILED;
    }
 
+   ArrayResize(g_tracks, 0);
    UpdateBreakersState();
    ComputeClosedBarSmcM15();
    ReadAiBridgeSignal();
@@ -985,33 +1150,19 @@ void OnTick()
 {
    if(!IsDemoAccountEnforced()) return;
 
-   ulong tk = 0;
-   bool hasPos = HasOurPosition(tk);
+   PruneClosedTracksAndNotify();
+   ManageAllPositionsBeAndTrail();
 
-   // Detect external SL/TP hit & push notification with realized PnL
-   if(!hasPos && g_posTicket != 0)
+   // If Autonomous AI orders CLOSE while holding positions -> close all safely
+   ulong tks[];
+   int openCnt = GetOurPositions(tks);
+   if(openCnt > 0 && g_aiSig.fresh && g_aiSig.action == "CLOSE")
    {
-      ulong closedTk = g_posTicket;
-      g_posTicket = 0; g_posInitSlDist = 0.0; g_posPeakFav = 0.0; g_posBeLocked = false;
-      g_lastExitBarTime = iTime(_Symbol, PERIOD_M15, 0);
-      UpdateBreakersState();
-      NotifyMobile(StringFormat("ปิดไม้อัตโนมัติ (SL/TP) [%s #%I64u] | Equity: %.2f | แพ้ติด: %d",
-                                _Symbol, closedTk, AccountInfoDouble(ACCOUNT_EQUITY), g_consecLosses));
-   }
-
-   // Always manage BE (+1.0R) & ATR Trail (+1.2R) live on every tick
-   if(hasPos)
-   {
-      ManageBreakevenAndTrailing(tk);
-      // Check Autonomous AI CLOSE command for open position
-      if(g_aiSig.fresh && g_aiSig.action == "CLOSE")
-      {
-         g_hudAiAction = "CLOSE";
-         g_hudAiReason = g_aiSig.reason_th;
-         CloseOurPosition(tk, "AI_AUTONOMOUS_CLOSE: " + g_aiSig.reason_th);
-         RenderDarkThaiHud();
-         return;
-      }
+      g_hudAiAction = "CLOSE";
+      g_hudAiReason = g_aiSig.reason_th;
+      CloseAllOurPositions("AI_AUTONOMOUS_CLOSE: " + g_aiSig.reason_th);
+      RenderDarkThaiHud();
+      return;
    }
 
    // Closed-bar M15 evaluation gate (100% Non-Repainting!)
@@ -1024,7 +1175,6 @@ void OnTick()
    UpdateBreakersState();
    g_newsBlockedNow = CheckHardNewsBlackout(g_newsReasonNow);
 
-   // Update MTF Bias (D1 / H1 / M15 / M5) on strictly closed bars (shift=1)
    double m5e20=0, m5e50=0, m15e20=0, m15e50=0, h1e20=0, h1e50=0, d1e10=0, d1e20=0;
    ReadBuf(g_hM5Ema20,  1, m5e20);  ReadBuf(g_hM5Ema50,  1, m5e50);
    ReadBuf(g_hM15Ema20, 1, m15e20); ReadBuf(g_hM15Ema50, 1, m15e50);
@@ -1038,24 +1188,13 @@ void OnTick()
    g_hudBiasText = StringFormat("D1:%s H1:%s M15:%s M5:%s",
                                 (bD1 > 0 ? "UP" : "DN"), (bH1 > 0 ? "UP" : "DN"),
                                 (bM15 > 0 ? "UP" : "DN"), (bM5 > 0 ? "UP" : "DN"));
-
    DrawSmcZonesOnChart();
-
-   if(hasPos)
-   {
-      g_hudAiAction = g_aiSig.fresh ? g_aiSig.action : "HOLD";
-      g_hudAiReason = g_aiSig.fresh ? g_aiSig.reason_th : "ถือตามแผน BE +1.0R / ATR Trail +1.2R";
-      RenderDarkThaiHud();
-      return;
-   }
-
-   if(g_lastExitBarTime == curBarT) { RenderDarkThaiHud(); return; }
 
    // Hard News & Breaker Checks (AI CANNOT OVERRIDE!)
    if(g_newsBlockedNow)
    {
       g_hudAiAction = "SKIP";
-      g_hudAiReason = "หยุดเทรดช่วงข่าว: " + g_newsReasonNow;
+      g_hudAiReason = "หยุดเปิดไม้ช่วงข่าว: " + g_newsReasonNow;
       if(!g_newsAlertSent) { g_newsAlertSent = true; NotifyMobile("NEWS BLACKOUT [" + _Symbol + "]: " + g_newsReasonNow); }
       RenderDarkThaiHud();
       return;
@@ -1077,7 +1216,7 @@ void OnTick()
       return;
    }
 
-   // Decision Layer: 1) Fresh Python Calibrated ML + TreeSHAP + Gemini Bridge | 2) Native Closed-Bar SMC Fallback
+   // Decision Layer: Unlimited Safe Pyramiding (guarded by Open-Risk <= 3.0% + No Averaging Down + Margin >= 300%)
    if(g_aiSig.fresh)
    {
       g_hudAiAction = g_aiSig.action;
@@ -1085,7 +1224,7 @@ void OnTick()
       if(g_aiSig.action == "BUY" || g_aiSig.action == "SELL")
       {
          int dir = (g_aiSig.action == "BUY") ? 1 : -1;
-         ExecuteHardGuardedOrder(dir, g_aiSig.sl, g_aiSig.tp, g_aiSig.risk_pct, g_aiSig.risk_tier);
+         ExecuteHardGuardedOrder(dir, g_aiSig.sl, g_aiSig.tp, g_aiSig.risk_pct, g_aiSig.risk_tier, curBarT);
       }
    }
    else if(InpAllowNativeSmcFallback)
@@ -1114,12 +1253,12 @@ void OnTick()
 
          g_hudAiAction = (dir > 0 ? "BUY" : "SELL");
          g_hudAiReason = StringFormat("Native SMC %s (%s) | BOS+OB/FVG ตรงเทรนด์ H1", g_hudAiAction, tierLbl);
-         ExecuteHardGuardedOrder(dir, slPx, tpPx, riskPct, tierLbl);
+         ExecuteHardGuardedOrder(dir, slPx, tpPx, riskPct, tierLbl, curBarT);
       }
       else
       {
-         g_hudAiAction = "SKIP";
-         g_hudAiReason = "รอ SMC (BOS + OB Retest/Confirm หรือ Live FVG) ตรงเทรนด์ H1";
+         g_hudAiAction = (openCnt > 0) ? "HOLD" : "SKIP";
+         g_hudAiReason = (openCnt > 0) ? "ถือไม้เดิมตามแผน + รอจังหวะซ้อนไม้เพิ่ม" : "รอ SMC (BOS + OB Retest/Confirm หรือ Live FVG) ตรงเทรนด์ H1";
       }
    }
    else
