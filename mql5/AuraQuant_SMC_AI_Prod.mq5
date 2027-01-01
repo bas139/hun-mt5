@@ -606,7 +606,7 @@ void ReadAiBridgeSignal()
    if(g_isTester) return;
 
    string fn = InpAiBridgeFolder + "\\signal_" + SanitizeId(_Symbol) + ".txt";
-   int fh = FileOpen(fn, FILE_READ | FILE_TXT | FILE_ANSI | FILE_COMMON);
+   int fh = FileOpen(fn, FILE_READ | FILE_TXT | FILE_ANSI | FILE_COMMON, '\t', CP_UTF8);
    if(fh == INVALID_HANDLE) return;
 
    AiBridgeSignal s;
@@ -1007,43 +1007,68 @@ void DrawSmcZonesOnChart()
    else { ObjectDelete(0, bosLine); ObjectDelete(0, bosLbl); }
 }
 
-void SetHudRow(int idx, const string text, color col, int fontSize = 9, bool bold = false)
+void SetHudRow(int idx, int boxX, int yPos, const string text, color col, int fontSize = 9)
 {
    string name = HUD_PREFIX + "L" + IntegerToString(idx);
    if(ObjectFind(0, name) < 0)
    {
       ObjectCreate(0, name, OBJ_LABEL, 0, 0, 0);
       ObjectSetInteger(0, name, OBJPROP_CORNER, CORNER_LEFT_UPPER);
-      ObjectSetInteger(0, name, OBJPROP_XDISTANCE, 22);
       ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
       ObjectSetInteger(0, name, OBJPROP_HIDDEN, true);
+      ObjectSetInteger(0, name, OBJPROP_ZORDER, 2);
    }
-   ObjectSetInteger(0, name, OBJPROP_YDISTANCE, 28 + idx * 19);
-   ObjectSetString(0, name, OBJPROP_FONT, bold ? "Tahoma Bold" : "Tahoma");
+   ObjectSetInteger(0, name, OBJPROP_XDISTANCE, boxX + 14);
+   ObjectSetInteger(0, name, OBJPROP_YDISTANCE, yPos);
+   ObjectSetString(0, name, OBJPROP_FONT, "Tahoma");
    ObjectSetInteger(0, name, OBJPROP_FONTSIZE, fontSize);
    ObjectSetInteger(0, name, OBJPROP_COLOR, col);
-   ObjectSetString(0, name, OBJPROP_TEXT, text);
+   // MT5 OBJ_LABEL hard limit is 63 chars -> clamp safely to 60 chars to prevent cut glitches
+   ObjectSetString(0, name, OBJPROP_TEXT, StringSubstr(text, 0, 60));
 }
 
 void RenderDarkThaiHud()
 {
    if(!InpShowDarkHud || (g_isTester && !g_isVisual)) return;
 
+   int boxX = 14;
+   int boxY = 34;   // Clears MT5 top-left OHLC header cleanly
+   int boxW = 500;
+   int boxH = 250;
+
    string bg = HUD_PREFIX + "BG";
    if(ObjectFind(0, bg) < 0)
    {
       ObjectCreate(0, bg, OBJ_RECTANGLE_LABEL, 0, 0, 0);
       ObjectSetInteger(0, bg, OBJPROP_CORNER, CORNER_LEFT_UPPER);
-      ObjectSetInteger(0, bg, OBJPROP_XDISTANCE, 12);
-      ObjectSetInteger(0, bg, OBJPROP_YDISTANCE, 18);
-      ObjectSetInteger(0, bg, OBJPROP_XSIZE, 490);
-      ObjectSetInteger(0, bg, OBJPROP_YSIZE, 206);
-      ObjectSetInteger(0, bg, OBJPROP_BGCOLOR, C'15,23,42');
       ObjectSetInteger(0, bg, OBJPROP_BORDER_TYPE, BORDER_FLAT);
-      ObjectSetInteger(0, bg, OBJPROP_BORDER_COLOR, C'51,65,85');
       ObjectSetInteger(0, bg, OBJPROP_SELECTABLE, false);
       ObjectSetInteger(0, bg, OBJPROP_HIDDEN, true);
+      ObjectSetInteger(0, bg, OBJPROP_ZORDER, 0);
    }
+   ObjectSetInteger(0, bg, OBJPROP_XDISTANCE, boxX);
+   ObjectSetInteger(0, bg, OBJPROP_YDISTANCE, boxY);
+   ObjectSetInteger(0, bg, OBJPROP_XSIZE, boxW);
+   ObjectSetInteger(0, bg, OBJPROP_YSIZE, boxH);
+   ObjectSetInteger(0, bg, OBJPROP_BGCOLOR, C'15,23,42');
+   ObjectSetInteger(0, bg, OBJPROP_BORDER_COLOR, C'65,78,96');
+
+   string sep = HUD_PREFIX + "SEP";
+   if(ObjectFind(0, sep) < 0)
+   {
+      ObjectCreate(0, sep, OBJ_RECTANGLE_LABEL, 0, 0, 0);
+      ObjectSetInteger(0, sep, OBJPROP_CORNER, CORNER_LEFT_UPPER);
+      ObjectSetInteger(0, sep, OBJPROP_BORDER_TYPE, BORDER_FLAT);
+      ObjectSetInteger(0, sep, OBJPROP_SELECTABLE, false);
+      ObjectSetInteger(0, sep, OBJPROP_HIDDEN, true);
+      ObjectSetInteger(0, sep, OBJPROP_ZORDER, 1);
+   }
+   ObjectSetInteger(0, sep, OBJPROP_XDISTANCE, boxX + 12);
+   ObjectSetInteger(0, sep, OBJPROP_YDISTANCE, boxY + 34);
+   ObjectSetInteger(0, sep, OBJPROP_XSIZE, boxW - 24);
+   ObjectSetInteger(0, sep, OBJPROP_YSIZE, 1);
+   ObjectSetInteger(0, sep, OBJPROP_BGCOLOR, C'51,65,85');
+   ObjectSetInteger(0, sep, OBJPROP_BORDER_COLOR, C'51,65,85');
 
    double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
    double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
@@ -1068,48 +1093,51 @@ void RenderDarkThaiHud()
       if(ti >= 0 && g_tracks[ti].beLocked) beCnt++;
    }
 
-   string smcStr = StringFormat("SMC(M15): BOS=%s | OB=%s%s | FVG=%s",
-                                (g_bosDir > 0 ? "UP" : (g_bosDir < 0 ? "DN" : "-")),
-                                (g_obDir  > 0 ? "BULL" : (g_obDir < 0 ? "BEAR" : "-")),
-                                (g_obConfirm ? "(CFM)" : (g_obRetest ? "(RET)" : "")),
-                                (g_fvgDir > 0 ? "BULL" : (g_fvgDir < 0 ? "BEAR" : "-")));
+   string modeTag = InpEnableTurboM5 ? (InpTurboAllowBreak8 ? "TURBO T5" : "TURBO T4") : "SMC M15";
+   string demoTag = InpHardDemoLock ? "DEMO LOCK" : "UNLOCKED";
+   string l0 = StringFormat("AuraQuant %s | %s [%s]", modeTag, _Symbol, demoTag);
+   string l1 = StringFormat("Spot: %.2f | Sp: %.1f (Sp/ATR %.3f / %.2f)", bid, sp, spRatio, InpMaxSpreadAtrRatio);
+   string l2 = StringFormat("เทรนด์: %s", g_hudBiasText);
+   string l3 = StringFormat("SMC(M15): BOS=%s | OB=%s%s | FVG=%s",
+                            (g_bosDir > 0 ? "UP" : (g_bosDir < 0 ? "DN" : "-")),
+                            (g_obDir  > 0 ? "BULL" : (g_obDir < 0 ? "BEAR" : "-")),
+                            (g_obConfirm ? "(CFM)" : (g_obRetest ? "(RET)" : "")),
+                            (g_fvgDir > 0 ? "BULL" : (g_fvgDir < 0 ? "BEAR" : "-")));
 
-   string mlStr = g_aiSig.fresh
-                  ? StringFormat("ML(%s): BUY %.0f%% | SELL %.0f%% | %s",
-                                 g_aiSig.engine, g_aiSig.prob_buy * 100.0, g_aiSig.prob_sell * 100.0,
-                                 StringSubstr(g_aiSig.top_shap, 0, 34))
-                  : "ML Brain: ออฟไลน์ (โหมด Native Closed-Bar SMC)";
+   string engShort = (StringFind(g_aiSig.engine, "GEMINI") >= 0) ? "GEMINI+ML" : "ML+SHAP";
+   string l4 = g_aiSig.fresh
+               ? StringFormat("AI(%s): BUY %.0f%% | SELL %.0f%% | HOLD %.0f%%",
+                              engShort, g_aiSig.prob_buy * 100.0, g_aiSig.prob_sell * 100.0, g_aiSig.prob_hold * 100.0)
+               : "AI Brain: ออฟไลน์ (ใช้ Native Closed-Bar SMC)";
 
-   string brkStr = StringFormat("เกราะกันแตก: วันนี้ %+.2f%% (-%.1f%%) | OpenRisk %.2f%%/%.1f%% | แพ้ติด %d/%d%s",
-                                dayPct, InpDailyLossLimitPct, openRiskPct, InpMaxTotalOpenRiskPct,
-                                g_consecLosses, InpConsecLossLimit,
-                                (g_dailyHalted ? " [HALT]" : (inCd ? " [CD]" : " [OK]")));
+   string l5 = "ข่าว: " + StringSubstr(g_newsReasonNow, 0, 50);
+   string stFlag = g_dailyHalted ? " [HALT]" : (inCd ? " [CD]" : " [OK]");
+   string l6 = StringFormat("เกราะ: วันนี้ %+.2f%% | Risk %.2f%%/%.1f%% | L:%d/%d%s",
+                            dayPct, openRiskPct, InpMaxTotalOpenRiskPct, g_consecLosses, InpConsecLossLimit, stFlag);
 
-   string capStr = (InpMaxOpenPositions == 0) ? "ไม่จำกัด(ซ้อนเมื่อปลอดภัย)" : IntegerToString(InpMaxOpenPositions);
-   string posStr = (openCnt > 0)
-                   ? StringFormat("ถืออยู่ %d ไม้ (BEล็อกแล้ว %d) | Float PnL: %+.2f | โควตา: %s", openCnt, beCnt, totalFloat, capStr)
-                   : StringFormat("ออเดอร์: ว่าง (0 ไม้ | โควตา: %s) | ห้ามถัวแพ้ 100%%", capStr);
+   string l7 = StringFormat("AI [%s]: %s", g_hudAiAction, StringSubstr(g_hudAiReason, 0, 48));
+   string l8 = (openCnt > 0)
+               ? StringFormat("ถืออยู่ %d ไม้ (BE:%d) | PnL: %+.2f | ซ้อนไม่จำกัด", openCnt, beCnt, totalFloat)
+               : "ออเดอร์: ว่าง (0 ไม้ | ซ้อนไม่จำกัดเมื่อถูกทาง)";
    color posCol = (openCnt == 0) ? C'148,163,184' : ((totalFloat >= 0.0) ? C'74,222,128' : C'248,113,113');
 
-   SetHudRow(0, StringFormat("AuraQuant %s | %s | %s", AQ_SMC_VERSION, _Symbol, (InpHardDemoLock ? "HARD DEMO LOCK" : "UNLOCKED")), C'56,189,248', 9, true);
-   SetHudRow(1, StringFormat("Spot: %.2f | Spread/ATR: %.3f (Max %.2f) | %s", bid, spRatio, InpMaxSpreadAtrRatio, g_hudBiasText), C'226,232,240', 8);
-   SetHudRow(2, smcStr, C'167,243,208', 8);
-   SetHudRow(3, mlStr, C'196,181,253', 8);
-   SetHudRow(4, "ข่าว: " + g_newsReasonNow, (g_newsBlockedNow ? C'251,146,60' : C'134,239,172'), 8);
-   SetHudRow(5, brkStr, ((g_dailyHalted || inCd) ? C'248,113,113' : C'203,213,225'), 8);
-   SetHudRow(6, StringFormat("AI ตัดสินใจ [%s]: %s", g_hudAiAction, StringSubstr(g_hudAiReason, 0, 56)), C'250,204,21', 8, true);
-   SetHudRow(7, posStr, posCol, 8);
+   SetHudRow(0, boxX, boxY + 10,  l0, C'245,196,81',  10);
+   SetHudRow(1, boxX, boxY + 44,  l1, C'226,232,240', 9);
+   SetHudRow(2, boxX, boxY + 68,  l2, C'186,230,253', 9);
+   SetHudRow(3, boxX, boxY + 92,  l3, C'167,243,208', 9);
+   SetHudRow(4, boxX, boxY + 116, l4, C'196,181,253', 9);
+   SetHudRow(5, boxX, boxY + 140, l5, (g_newsBlockedNow ? C'251,146,60' : C'134,239,172'), 9);
+   SetHudRow(6, boxX, boxY + 164, l6, ((g_dailyHalted || inCd) ? C'248,113,113' : C'203,213,225'), 9);
+   SetHudRow(7, boxX, boxY + 188, l7, C'250,204,21',  9);
+   SetHudRow(8, boxX, boxY + 214, l8, posCol,         9);
+   ChartRedraw(0);
 }
 
 void ClearVisualObjects()
 {
-   int total = ObjectsTotal(0, 0, -1);
-   for(int i = total - 1; i >= 0; i--)
-   {
-      string nm = ObjectName(0, i, 0, -1);
-      if(StringFind(nm, HUD_PREFIX) == 0 || StringFind(nm, ZONE_PREFIX) == 0)
-         ObjectDelete(0, nm);
-   }
+   ObjectsDeleteAll(0, HUD_PREFIX);
+   ObjectsDeleteAll(0, ZONE_PREFIX);
+   ChartRedraw(0);
 }
 
 void RefreshLiveHudAnalysis()
@@ -1207,6 +1235,7 @@ int OnInit()
    }
 
    ArrayResize(g_tracks, 0);
+   ClearVisualObjects();
    UpdateBreakersState();
    ComputeClosedBarSmcM15();
    ReadAiBridgeSignal();
