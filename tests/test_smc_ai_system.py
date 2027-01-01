@@ -130,32 +130,34 @@ def test_mql5_smc_ai_prod_all_5_pillars_static_audit():
     # Pillar 1: Non-repainting M5/M15/H1/D1 SMC
     assert "ComputeClosedBarSmcM15()" in src
     assert "PERIOD_M5" in src and "PERIOD_M15" in src and "PERIOD_H1" in src and "PERIOD_D1" in src
-    # Pillar 2: Autonomous 0.25/0.50/1.00% + HOLD/CLOSE
-    assert "InpRiskProbePct          = 0.25" in src
-    assert "InpRiskNormalPct         = 0.50" in src
-    assert "InpRiskHighPct           = 1.00" in src
+    # Pillar 2: Autonomous Bold Tiers (0.50/1.00/1.50%) + HOLD/CLOSE
+    assert "InpRiskProbePct          = 0.50" in src
+    assert "InpRiskNormalPct         = 1.00" in src
+    assert "InpRiskHighPct           = 1.50" in src
     assert 'g_aiSig.action == "CLOSE"' in src
-    # Pillar 3: Breakeven +1.0R & ATR Trail +1.2R (1.2x M15 ATR)
-    assert "InpBreakevenTriggerR     = 1.00" in src
-    assert "InpTrailTriggerR         = 1.20" in src
-    assert "InpTrailM15AtrMult       = 1.20" in src
-    # Pillar 4: Hard News Blackout + 5-Layer Breakers + Hard Demo Lock
+    # Pillar 3: Configurable Breakeven & M15 ATR Chandelier Trailing
+    assert "InpBreakevenTriggerR" in src
+    assert "InpTrailTriggerR" in src
+    assert "InpTrailM15AtrMult" in src
+    # Pillar 4: Hard News Blackout + 5-Layer Breakers + Hard Demo Lock + Turbo M5
     assert "CalendarValueHistory" in src
     assert "InpHighNewsWindowMin     = 30" in src
     assert "InpMedNewsWindowMin      = 15" in src
     assert "InpMaxSpreadAtrRatio     = 0.15" in src
     assert "InpMaxRiskCapPct         = 1.50" in src
     assert "InpMinRR                 = 1.50" in src
-    assert "InpDailyLossLimitPct     = 3.00" in src
+    assert "InpDailyLossLimitPct     = 4.00" in src
     assert "InpConsecLossLimit       = 3" in src
-    assert "InpCooldownMinutes       = 60" in src
+    assert "InpCooldownMinutes       = 45" in src
     assert "InpHardDemoLock          = true" in src
     assert "ACCOUNT_TRADE_MODE_DEMO" in src
+    assert "InpEnableTurboM5         = true" in src
+    assert "InpTurboAllowBreak8" in src
     # Unlimited Safe Pyramiding + Anti-Blowup Portfolio Armor
     assert "InpMaxOpenPositions      = 0" in src
-    assert "InpMaxTotalOpenRiskPct   = 3.00" in src
+    assert "InpMaxTotalOpenRiskPct   = 4.50" in src
     assert "InpNoAveragingDown       = true" in src
-    assert "InpMinMarginLevelPct     = 300.0" in src
+    assert "InpMinMarginLevelPct     = 250.0" in src
     assert "ComputePortfolioOpenRiskPct(" in src
     assert "ManageAllPositionsBeAndTrail()" in src
     # Pillar 5: Dark Thai HUD + OB/FVG/BOS Zones + Mobile Push

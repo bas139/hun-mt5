@@ -18,6 +18,7 @@ InpConsecLossLimit=3
 InpCooldownMinutes=60
 InpMaxLotSize=2.00
 InpMaxRiskOvershootMult=1.25
+InpEnableTurboM5=false
 InpEnableUsdCalendar=true
 InpHighNewsWindowMin=30
 InpMedNewsWindowMin=15

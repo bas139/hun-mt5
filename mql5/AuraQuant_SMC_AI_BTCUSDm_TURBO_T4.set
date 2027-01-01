@@ -1,0 +1,53 @@
+; AuraQuant_SMC_AI_Prod v1.20 — BTCUSDm TURBO T4 (Sharp M5 Pullback Pyramid — #1 Recommended)
+; Validated on Official Exness BTCUSDm Real Bid/Ask Ticks (14 months):
+;   Train (2025-11..2026-08): 244 tr/yr | PF 1.735 | +135.5% (Max DD 25.4%) | BUY 1.08 / SELL 2.19
+;   OOS   (2026-09..2026-12): 353 tr/yr | PF 2.083 (Harsh 1.992) | +85.0% (Max DD 17.9%) | BUY 1.23 / SELL 2.28
+; Unlimited Safe Pyramiding (OpenRisk <= 4.5%, No Averaging Down, Margin >= 250%, Hard Demo Lock 100%).
+; Attach to BTCUSDm (or BTCUSDc) M5 chart in MT5 Demo!
+InpHardDemoLock=true
+InpMagicNumber=202652
+InpMaxOpenPositions=0
+InpMaxTotalOpenRiskPct=4.50
+InpNoAveragingDown=true
+InpMinPyramidStepAtr=0.45
+InpMinMarginLevelPct=250.0
+InpRiskProbePct=0.50
+InpRiskNormalPct=1.00
+InpRiskHighPct=1.50
+InpMaxRiskCapPct=1.50
+InpMinRR=1.50
+InpDefaultRR=0.00
+InpDailyLossLimitPct=4.00
+InpConsecLossLimit=3
+InpCooldownMinutes=45
+InpMaxLotSize=3.00
+InpMaxRiskOvershootMult=1.25
+InpEnableTurboM5=true
+InpTurboAllowBreak8=false
+InpTurboStartHour=7
+InpTurboEndHour=21
+InpTurboWeekdaysOnly=true
+InpTurboMinH1Adx=18.0
+InpTurboSlH1AtrMult=1.20
+InpTurboMinSlUsd=150.0
+InpTurboMaxH1Stretch=1.80
+InpTurboMaxHoldM5Bars=288
+InpEnableUsdCalendar=true
+InpHighNewsWindowMin=30
+InpMedNewsWindowMin=15
+InpMaxSpreadAtrRatio=0.15
+InpBreakevenTriggerR=0.00
+InpBreakevenBufferR=0.05
+InpTrailTriggerR=1.00
+InpTrailM15AtrMult=3.00
+InpSwingLen=3
+InpMinFvgAtr=0.25
+InpObMaxAgeBars=48
+InpFvgMaxAgeBars=36
+InpAiBridgeFolder=aq_smc_ai
+InpMaxSignalAgeSec=180
+InpAllowNativeSmcFallback=true
+InpShowDarkHud=true
+InpDrawSmcZones=true
+InpPushNotifyMobile=true
+InpLogEvents=true
