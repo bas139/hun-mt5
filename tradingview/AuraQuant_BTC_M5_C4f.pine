@@ -1,0 +1,260 @@
+//@version=5
+// ============================================================================
+// AuraQuant BTC M5 C4f — Multi-Timeframe (H4 + H1 -> M5 Pullback & Trail)
+// Locked Pure-Rule Strategy (Zero-Lookahead, 1:1 Parity with Python & MQL5 EA)
+//
+// Validated on Official Exness BTCUSDm Real Bid/Ask Ticks (14 months):
+//   - TRAIN (2025-11..2026-08): PF 1.458 | +25.24R | Max DD 9.87R
+//   - OOS   (2026-09..2026-12): PF 1.830 | +17.52R | Max DD 6.26R (Harsh PF 1.808)
+//
+// Attach STRICTLY to a 5-minute (M5) BTC chart (e.g., EXNESS:BTCUSD / BINANCE:BTCUSDT).
+// ============================================================================
+strategy(
+    title                 = "AuraQuant BTC M5 C4f (H4+H1 -> M5 Pullback)",
+    shorttitle            = "AQ BTC C4f M5",
+    overlay               = true,
+    initial_capital       = 10000,
+    default_qty_type      = strategy.fixed,
+    default_qty_value     = 0.01,
+    commission_type       = strategy.commission.percent,
+    commission_value      = 0.03,
+    slippage              = 10,
+    pyramiding            = 0,
+    calc_on_every_tick    = false,
+    process_orders_on_close = false
+)
+
+// ----------------------------------------------------------------------------
+// 1. Inputs (Locked C4f Defaults — DO NOT TUNE ON OOS)
+// ----------------------------------------------------------------------------
+grpRisk  = "=== Risk & Position Sizing ==="
+riskPct       = input.float(1.00,  "Risk Per Trade (% Equity)", minval=0.1, maxval=5.0, step=0.1, group=grpRisk)
+minSlUsd      = input.float(150.0, "Minimum Hard SL (USD)",     minval=20.0, step=10.0, group=grpRisk)
+maxLeverage   = input.float(20.0,  "Max Position Notional / Equity Cap", minval=1.0, maxval=100.0, step=1.0, group=grpRisk)
+
+grpRules = "=== Locked C4f HTF (H4+H1) -> M5 Rules ==="
+sessStartHr   = input.int(7,      "Active Session Start Hour (UTC, incl.)", minval=0, maxval=23, group=grpRules)
+sessEndHr     = input.int(20,     "Active Session End Hour (UTC, incl.)",   minval=0, maxval=23, group=grpRules)
+weekdaysOnly  = input.bool(true,  "Weekdays Only (Skip Sat/Sun Chop)",      group=grpRules)
+minH1Adx      = input.float(20.0, "Min H1 ADX(14) Trend Strength",          minval=5.0, maxval=50.0, step=1.0, group=grpRules)
+slH1AtrMult   = input.float(1.20, "Structural Hard SL (x H1 ATR14)",        minval=0.5, maxval=3.0, step=0.1, group=grpRules)
+trailStartR   = input.float(1.00, "Activate Chandelier Trail After (+R)",   minval=0.5, maxval=3.0, step=0.1, group=grpRules)
+trailH1Mult   = input.float(2.00, "Chandelier Trail Distance (x H1 ATR14)", minval=0.5, maxval=4.0, step=0.1, group=grpRules)
+maxHoldBars   = input.int(288,    "Max Hold Safety Time Stop (M5 bars)",    minval=24, maxval=1000, step=12, group=grpRules)
+
+grpVis   = "=== Display & Alerts ==="
+showHud       = input.bool(true,  "Show Status HUD Table", group=grpVis)
+showEmas      = input.bool(true,  "Plot M5 EMA20 & EMA50", group=grpVis)
+
+// ----------------------------------------------------------------------------
+// 2. Exact MT5-Parity Indicator Helpers (iATR = SMA(TR), iADX = EMA-smoothed)
+// ----------------------------------------------------------------------------
+f_mt5_atr(int len) =>
+    ta.sma(ta.tr(true), len)
+
+f_mt5_adx(int len) =>
+    float upMove = high - high[1]
+    float dnMove = low[1] - low
+    float plusDM = (upMove > dnMove and upMove > 0.0) ? upMove : 0.0
+    float minusDM = (dnMove > upMove and dnMove > 0.0) ? dnMove : 0.0
+    float trVal = ta.tr(true)
+    float pd = trVal != 0.0 ? (100.0 * plusDM / trVal) : 0.0
+    float nd = trVal != 0.0 ? (100.0 * minusDM / trVal) : 0.0
+    float pdi = ta.ema(pd, len)
+    float ndi = ta.ema(nd, len)
+    float denom = pdi + ndi
+    float dx = denom != 0.0 ? (100.0 * math.abs(pdi - ndi) / denom) : 0.0
+    ta.ema(dx, len)
+
+// ----------------------------------------------------------------------------
+// 3. Strictly Causal HTF (H1 & H4) Closed-Bar Lookups — ZERO LOOKAHEAD
+//    Uses [1] + lookahead_on (official TradingView non-repainting MTF pattern)
+// ----------------------------------------------------------------------------
+[h1Ema20, h1Ema50, h1Atr14, h1Adx14] = request.security(
+    syminfo.tickerid, "60",
+    [ta.ema(close, 20)[1], ta.ema(close, 50)[1], f_mt5_atr(14)[1], f_mt5_adx(14)[1]],
+    gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_on
+)
+
+[h4Ema20, h4Ema50, h4Ema100] = request.security(
+    syminfo.tickerid, "240",
+    [ta.ema(close, 20)[1], ta.ema(close, 50)[1], ta.ema(close, 100)[1]],
+    gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_on
+)
+
+// M5 Native Indicators (evaluated on confirmed closed bar)
+m5Ema20 = ta.ema(close, 20)
+m5Ema50 = ta.ema(close, 50)
+m5Atr14 = f_mt5_atr(14)
+m5Rsi14 = ta.rsi(close, 14)
+
+// ----------------------------------------------------------------------------
+// 4. Session, Timeframe & Bias Checks
+// ----------------------------------------------------------------------------
+isM5Chart = timeframe.isminutes and timeframe.multiplier == 5
+utcHr     = hour(time, "UTC")
+utcDow    = dayofweek(time, "UTC") // 1=Sun, 2=Mon .. 6=Fri, 7=Sat
+isWeekday = (utcDow != dayofweek.saturday) and (utcDow != dayofweek.sunday)
+inSession = (not weekdaysOnly or isWeekday) and (utcHr >= sessStartHr and utcHr <= sessEndHr)
+
+htfReady  = not na(h1Ema20) and not na(h1Ema50) and not na(h1Atr14) and not na(h1Adx14) and not na(h4Ema100) and h1Atr14 > 50.0
+h1Up      = h1Ema20 > h1Ema50
+h4Up      = h4Ema20 > h4Ema50 and h4Ema50 > h4Ema100
+h1Dn      = h1Ema20 < h1Ema50
+h4Dn      = h4Ema20 < h4Ema50 and h4Ema50 < h4Ema100
+adxOk     = h1Adx14 >= minH1Adx
+
+// Locked C4f M5 Pullback & Resumption Close Conditions (1:1 Parity)
+rawLong = (
+    isM5Chart and inSession and htfReady and adxOk and
+    h1Up and h4Up and
+    m5Ema20 > m5Ema50 and
+    math.min(low, low[1]) <= m5Ema20 and
+    low >= (m5Ema50 - 0.5 * m5Atr14) and
+    m5Rsi14[1] <= 50.0 and
+    close > open and
+    close > m5Ema20 and
+    close > high[1]
+)
+
+rawShort = (
+    isM5Chart and inSession and htfReady and adxOk and
+    h1Dn and h4Dn and
+    m5Ema20 < m5Ema50 and
+    math.max(high, high[1]) >= m5Ema20 and
+    high <= (m5Ema50 + 0.5 * m5Atr14) and
+    m5Rsi14[1] >= 50.0 and
+    close < open and
+    close < m5Ema20 and
+    close < low[1]
+)
+
+// ----------------------------------------------------------------------------
+// 5. State Machine: Hard SL, On-Bar Chandelier Trail (+1.0R) & 24h Time Stop
+// ----------------------------------------------------------------------------
+var float posEntryPx   = na
+var float posInitSl    = na
+var float posCurSl     = na
+var float posPeakFav   = 0.0
+var int   posHeldBars  = 0
+var int   lastExitBar  = -1
+
+isFlat  = strategy.position_size == 0
+isLong  = strategy.position_size > 0
+isShort = strategy.position_size < 0
+
+// Detect position closed by broker/SL since previous bar
+if isFlat and not na(posEntryPx)
+    posEntryPx  := na
+    posInitSl   := na
+    posCurSl    := na
+    posPeakFav  := 0.0
+    posHeldBars := 0
+    lastExitBar := bar_index
+
+bool trailMovedEvent = false
+bool timeExitEvent   = false
+
+if not isFlat
+    // Sync actual fill price on entry bar
+    if na(posEntryPx)
+        posEntryPx  := strategy.position_avg_price
+        posCurSl    := isLong ? (posEntryPx - posInitSl) : (posEntryPx + posInitSl)
+        posPeakFav  := 0.0
+        posHeldBars := 0
+
+    posHeldBars += 1
+    float fav = isLong ? (high - posEntryPx) : (posEntryPx - low)
+    if fav > posPeakFav
+        posPeakFav := fav
+
+    float rPeak = posInitSl > 0.0 ? (posPeakFav / posInitSl) : 0.0
+
+    // Chandelier Trail updates strictly on confirmed bar close (applied next bar)
+    if rPeak >= trailStartR and not na(h1Atr14) and h1Atr14 > 50.0
+        if isLong
+            float cand = close - trailH1Mult * h1Atr14
+            if cand > posCurSl and cand < close
+                posCurSl := cand
+                trailMovedEvent := true
+        else if isShort
+            float cand = close + trailH1Mult * h1Atr14
+            if cand < posCurSl and cand > close
+                posCurSl := cand
+                trailMovedEvent := true
+
+    if posHeldBars >= maxHoldBars
+        strategy.close_all(comment="MAX_HOLD_24H")
+        timeExitEvent := true
+    else
+        if isLong
+            strategy.exit("C4f_L_Exit", from_entry="C4f_LONG", stop=posCurSl)
+        else if isShort
+            strategy.exit("C4f_S_Exit", from_entry="C4f_SHORT", stop=posCurSl)
+
+// New Entry Gate (strictly flat, not same bar as exit, SL >= minSlUsd)
+slDistNow  = htfReady ? (slH1AtrMult * h1Atr14) : na
+slValid    = not na(slDistNow) and slDistNow >= minSlUsd
+longCond   = isFlat and bar_index > lastExitBar and slValid and rawLong and barstate.isconfirmed
+shortCond  = isFlat and bar_index > lastExitBar and slValid and rawShort and barstate.isconfirmed
+
+f_calc_qty(float slD) =>
+    float riskCash = strategy.equity * (riskPct / 100.0)
+    float rawQty   = slD > 0.0 ? (riskCash / slD) : 0.0
+    float maxQty   = close > 0.0 ? ((strategy.equity * maxLeverage) / close) : rawQty
+    math.max(0.001, math.min(rawQty, maxQty))
+
+if longCond
+    float q = f_calc_qty(slDistNow)
+    posInitSl := slDistNow
+    posCurSl  := close - slDistNow
+    strategy.entry("C4f_LONG", strategy.long, qty=q)
+    strategy.exit("C4f_L_Exit", from_entry="C4f_LONG", stop=posCurSl)
+    alert('{"strategy":"AQ_BTC_C4f","symbol":"' + syminfo.ticker + '","side":"BUY","price":' + str.tostring(close, "#.##") + ',"sl_dist":' + str.tostring(slDistNow, "#.##") + ',"risk_pct":' + str.tostring(riskPct, "#.##") + '}', alert.freq_once_per_bar_close)
+
+if shortCond
+    float q = f_calc_qty(slDistNow)
+    posInitSl := slDistNow
+    posCurSl  := close + slDistNow
+    strategy.entry("C4f_SHORT", strategy.short, qty=q)
+    strategy.exit("C4f_S_Exit", from_entry="C4f_SHORT", stop=posCurSl)
+    alert('{"strategy":"AQ_BTC_C4f","symbol":"' + syminfo.ticker + '","side":"SELL","price":' + str.tostring(close, "#.##") + ',"sl_dist":' + str.tostring(slDistNow, "#.##") + ',"risk_pct":' + str.tostring(riskPct, "#.##") + '}', alert.freq_once_per_bar_close)
+
+// ----------------------------------------------------------------------------
+// 6. Alerts (TradingView UI Alert Conditions)
+// ----------------------------------------------------------------------------
+alertcondition(longCond,        title="AQ BTC C4f: LONG Entry",         message="AQ BTC C4f LONG on {{ticker}} M5 @ {{close}}")
+alertcondition(shortCond,       title="AQ BTC C4f: SHORT Entry",        message="AQ BTC C4f SHORT on {{ticker}} M5 @ {{close}}")
+alertcondition(trailMovedEvent, title="AQ BTC C4f: Trail SL Tightened", message="AQ BTC C4f Chandelier Trail SL updated on {{ticker}}")
+alertcondition(timeExitEvent,   title="AQ BTC C4f: 24h Time Stop Exit", message="AQ BTC C4f 24h Max-Hold Exit on {{ticker}}")
+
+// ----------------------------------------------------------------------------
+// 7. Visual Plots & Clean HUD Table
+// ----------------------------------------------------------------------------
+plot(showEmas ? m5Ema20 : na, "M5 EMA20", color=color.new(#38bdf8, 15), linewidth=1)
+plot(showEmas ? m5Ema50 : na, "M5 EMA50", color=color.new(#f59e0b, 15), linewidth=2)
+plot(not isFlat ? posCurSl : na, "Active Hard/Trail SL", color=color.new(#ef4444, 0), style=plot.style_linebr, linewidth=2)
+
+plotshape(longCond,  title="BUY C4f",  style=shape.triangleup,   location=location.belowbar, color=#22c55e, size=size.small, text="LONG")
+plotshape(shortCond, title="SELL C4f", style=shape.triangledown, location=location.abovebar, color=#ef4444, size=size.small, text="SHORT")
+
+var table hud = table.new(position.top_right, 2, 6, bgcolor=color.new(#111827, 12), border_width=1, border_color=color.new(#374151, 40))
+if showHud and barstate.islast
+    string biasTxt = (h1Up and h4Up) ? "BULLISH (LONG ONLY)" : ((h1Dn and h4Dn) ? "BEARISH (SHORT ONLY)" : "NEUTRAL (WAIT)")
+    color  biasCol = (h1Up and h4Up) ? #22c55e : ((h1Dn and h4Dn) ? #ef4444 : #9ca3af)
+    string sessTxt = not isM5Chart ? "WRONG TF! USE M5" : (inSession ? "ACTIVE (07-20 UTC)" : "OFF-SESSION (WAIT)")
+    color  sessCol = not isM5Chart ? #ef4444 : (inSession ? #22c55e : #f59e0b)
+    string posTxt  = isLong ? ("LONG | SL " + str.tostring(posCurSl, "#.0")) : (isShort ? ("SHORT | SL " + str.tostring(posCurSl, "#.0")) : "FLAT (0/1)")
+
+    table.cell(hud, 0, 0, "AQ BTC C4f (M5)", text_color=#f9fafb, text_size=size.small)
+    table.cell(hud, 1, 0, "Risk " + str.tostring(riskPct, "#.##") + "%", text_color=#93c5fd, text_size=size.small)
+    table.cell(hud, 0, 1, "HTF Bias (H4+H1)", text_color=#d1d5db, text_size=size.small)
+    table.cell(hud, 1, 1, biasTxt, text_color=biasCol, text_size=size.small)
+    table.cell(hud, 0, 2, "H1 ADX(14)", text_color=#d1d5db, text_size=size.small)
+    table.cell(hud, 1, 2, str.tostring(h1Adx14, "#.1") + (adxOk ? " (OK)" : " (LOW)"), text_color=adxOk ? #22c55e : #f59e0b, text_size=size.small)
+    table.cell(hud, 0, 3, "H1 ATR / 1.2x SL", text_color=#d1d5db, text_size=size.small)
+    table.cell(hud, 1, 3, "$" + str.tostring(h1Atr14, "#.0") + " / $" + str.tostring(slDistNow, "#.0"), text_color=#f9fafb, text_size=size.small)
+    table.cell(hud, 0, 4, "Session", text_color=#d1d5db, text_size=size.small)
+    table.cell(hud, 1, 4, sessTxt, text_color=sessCol, text_size=size.small)
+    table.cell(hud, 0, 5, "Position", text_color=#d1d5db, text_size=size.small)
+    table.cell(hud, 1, 5, posTxt, text_color=#f9fafb, text_size=size.small)

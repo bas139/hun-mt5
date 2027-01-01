@@ -20,6 +20,7 @@ from src.backtest.btc_m5_strategies import (
 ROOT = Path(__file__).resolve().parents[1]
 EA_PATH = ROOT / "mql5" / "AuraQuant_BTC_M5_C4f_Prod.mq5"
 PRESET_PATH = ROOT / "mql5" / "AuraQuant_BTC_M5_C4f_Exness_Risk10.set"
+PINE_PATH = ROOT / "tradingview" / "AuraQuant_BTC_M5_C4f.pine"
 
 
 def _make_synthetic_btc_m5(n_bars: int = 3000, direction: int = 1) -> pd.DataFrame:
@@ -127,3 +128,17 @@ def test_mql5_btc_c4f_prod_static_audit():
     assert re.search(r"InpMagicNumber=202641", preset)
     assert re.search(r"InpRiskPercent=1\.00", preset)
     assert re.search(r"InpAllowLiveAccount=false", preset)
+
+
+def test_pinescript_btc_c4f_static_audit():
+    """Verify TradingView Pine Script v5 uses non-repainting HTF lookups, Risk% sizing, and alerts."""
+    pine = PINE_PATH.read_text(encoding="utf-8")
+    assert "//@version=5" in pine
+    assert 'request.security(\n    syminfo.tickerid, "60"' in pine
+    assert 'request.security(\n    syminfo.tickerid, "240"' in pine
+    assert "barstate.isconfirmed" in pine
+    assert "slH1AtrMult" in pine
+    assert "trailH1Mult" in pine
+    assert "alertcondition(longCond" in pine
+    assert "alertcondition(shortCond" in pine
+
