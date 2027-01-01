@@ -165,5 +165,43 @@ def test_mql5_smc_ai_prod_all_5_pillars_static_audit():
     assert "DrawSmcZonesOnChart()" in src
     assert "SendNotification(" in src
 
+    # 6-Category Production QA Hardening Invariants
+    assert "ComputeLossPerLot(" in src and "OrderCalcProfit(" in src
+    assert "SYMBOL_TRADE_TICK_VALUE_LOSS" in src
+    assert "g_trade.SetTypeFillingBySymbol(_Symbol)" in src
+    assert "AQ_SMCAI_%I64d_%s_LASTBAR" in src
+    assert "slDist * 8.0" in src  # Mandatory Hard TP even in Turbo runner mode
+    assert "StringSubstr(clean, 0, 240)" in src  # Push notification <= 245 chars
+    assert "StringSubstr(text, 0, 60)" in src    # OBJ_LABEL <= 63 chars
+    assert "TERMINAL_SCREEN_DPI" in src          # High-DPI HUD scaling
+    assert "CHART_FOREGROUND, false" in src      # Candles never obscure HUD
+    assert "EventKillTimer()" in src and "IndicatorRelease(" in src and "ClearVisualObjects()" in src
+
     assert re.search(r"InpHardDemoLock=true", xau) and re.search(r"InpMagicNumber=202651", xau) and re.search(r"InpMaxOpenPositions=0", xau)
     assert re.search(r"InpHardDemoLock=true", btc) and re.search(r"InpMagicNumber=202652", btc) and re.search(r"InpMaxOpenPositions=0", btc)
+
+
+def test_failsafe_zero_price_and_atomic_bridge_writer(tmp_path: Path):
+    from run_smc_ai_brain import _write_signal_atomic
+
+    df = _make_synthetic_ohlc(250, base=85000.0)
+    snap = extract_latest_smc_snapshot(df, "BTCUSDm", "M15")
+    brain = AutonomousSMCBrain(gemini_api_key="")
+    ml_buy = CalibratedPrediction(0.10, 0.25, 0.65, "BUY", 0.65, [("h1_ema_bias", 0.30)])
+
+    dec_zero = brain.decide(
+        symbol="BTCUSDm", price=0.0, spread_px=15.0, atr_m15=250.0,
+        smc_m15=snap, h1_bias=1, d1_bias=1, ml_pred=ml_buy,
+        news_state=NewsGuardState(False, 0, "", []),
+    )
+    assert dec_zero.action == "SKIP" and dec_zero.engine_used == "FAILSAFE_GUARD"
+
+    dirty_dec = brain.decide(
+        symbol="BTCUSDm", price=85000.0, spread_px=15.0, atr_m15=250.0,
+        smc_m15=snap, h1_bias=1, d1_bias=1, ml_pred=ml_buy,
+        news_state=NewsGuardState(True, 9999999999, "Line1\nLine2\tTab", []),
+    )
+    out = _write_signal_atomic(tmp_path, "BTCUSDm", dirty_dec)
+    assert out.exists() and not out.with_suffix(".tmp").exists()
+    content = out.read_text(encoding="utf-8")
+    assert "\t" not in content and "news_reason=Line1 Line2 Tab" in content

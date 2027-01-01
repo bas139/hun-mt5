@@ -170,6 +170,26 @@ class AutonomousSMCBrain:
     ) -> AutonomousDecision:
         """Produce a guardrail-verified AutonomousDecision (flat or open-position)."""
         shap_str = self._format_shap(ml_pred.top_shap)
+        if not np.isfinite(price) or price <= 0.0 or not np.isfinite(atr_m15) or atr_m15 <= 0.0:
+            return AutonomousDecision(
+                symbol=symbol,
+                bar_time=smc_m15.bar_time,
+                action="HOLD" if open_position is not None else "SKIP",
+                risk_pct=0.0,
+                risk_tier_label="NONE",
+                entry_ref=0.0,
+                stop_loss=round(open_position.sl, 4) if open_position is not None else 0.0,
+                take_profit=round(open_position.tp, 4) if open_position is not None else 0.0,
+                rr_ratio=0.0,
+                prob_buy=ml_pred.prob_buy,
+                prob_sell=ml_pred.prob_sell,
+                prob_hold=ml_pred.prob_hold,
+                top_shap_summary=shap_str,
+                news_blackout=news_state.blackout_active,
+                news_reason=news_state.trigger_headline,
+                engine_used="FAILSAFE_GUARD",
+                reason_th="พักปลอดภัย: ราคาหรือ ATR เป็น 0 / ตลาดยังไม่พร้อม",
+            )
         sp_atr = (spread_px / max(atr_m15, 1e-6)) if atr_m15 > 0 else 1.0
         st = smc_m15.state
 

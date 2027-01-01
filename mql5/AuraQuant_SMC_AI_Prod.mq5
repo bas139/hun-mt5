@@ -200,7 +200,10 @@ string SanitizeId(const string raw)
 void NotifyMobile(const string msg)
 {
    if(g_isTester || !InpPushNotifyMobile) return;
-   SendNotification(StringSubstr(msg, 0, 250));
+   string clean = msg;
+   StringReplace(clean, "\r", " ");
+   StringReplace(clean, "\n", " ");
+   SendNotification(StringSubstr(clean, 0, 240));
 }
 
 bool IsDemoAccountEnforced()
@@ -652,25 +655,43 @@ void ReadAiBridgeSignal()
 //+------------------------------------------------------------------+
 //| 5. Multi-Position BE (+1.0R), Trail (+1.2R), Close & Execution   |
 //+------------------------------------------------------------------+
-double ComputeCappedLot(double slDist, double reqRiskPct, double &outActualRiskPct, bool &outRejected)
+double ComputeLossPerLot(int dir, double refPx, double slDist)
+{
+   // 1. Broker-exact OrderCalcProfit (100% accurate for USD, THB, USC, any account currency!)
+   double calcProfit = 0.0;
+   ENUM_ORDER_TYPE oType = (dir >= 0) ? ORDER_TYPE_BUY : ORDER_TYPE_SELL;
+   double slPx = (dir >= 0) ? (refPx - slDist) : (refPx + slDist);
+   if(refPx > 0.0 && slDist > 0.0 && OrderCalcProfit(oType, _Symbol, 1.0, refPx, slPx, calcProfit))
+   {
+      double absLoss = MathAbs(calcProfit);
+      if(MathIsValidNumber(absLoss) && absLoss > 0.0)
+         return absLoss;
+   }
+   // 2. Fallback to SYMBOL_TRADE_TICK_VALUE_LOSS / SYMBOL_TRADE_TICK_VALUE
+   double tickSize = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
+   double tickVal  = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_VALUE_LOSS);
+   if(tickVal <= 0.0) tickVal = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_VALUE);
+   if(tickSize <= 0.0 || tickVal <= 0.0) return 0.0; // Fail-safe: reject if currency conversion unavailable!
+   return (slDist / tickSize) * tickVal;
+}
+
+double ComputeCappedLot(int dir, double refPx, double slDist, double reqRiskPct, double &outActualRiskPct, bool &outRejected)
 {
    outActualRiskPct = 0.0;
    outRejected      = false;
    double safeRisk  = MathMin(reqRiskPct, InpMaxRiskCapPct);
-   if(slDist <= 0.0 || safeRisk <= 0.0) { outRejected = true; return 0.0; }
+   if(slDist <= 0.0 || safeRisk <= 0.0 || refPx <= 0.0) { outRejected = true; return 0.0; }
 
-   double equity   = AccountInfoDouble(ACCOUNT_EQUITY);
-   double tickSize = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
-   double tickVal  = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_VALUE);
-   double minLot   = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
-   double maxLot   = MathMin(SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX), InpMaxLotSize);
-   double lotStep  = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
-   if(equity <= 0.0 || tickSize <= 0.0 || tickVal <= 0.0 || lotStep <= 0.0) { outRejected = true; return 0.0; }
+   double equity  = AccountInfoDouble(ACCOUNT_EQUITY);
+   double minLot  = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
+   double maxLot  = MathMin(SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX), InpMaxLotSize);
+   double lotStep = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
+   if(equity <= 0.0 || lotStep <= 0.0 || minLot <= 0.0) { outRejected = true; return 0.0; }
 
-   double riskMoney  = equity * (safeRisk / 100.0);
-   double lossPerLot = (slDist / tickSize) * tickVal;
+   double lossPerLot = ComputeLossPerLot(dir, refPx, slDist);
    if(lossPerLot <= 0.0) { outRejected = true; return 0.0; }
 
+   double riskMoney = equity * (safeRisk / 100.0);
    double lot = MathFloor((riskMoney / lossPerLot) / lotStep) * lotStep;
    if(lot < minLot) lot = minLot;
    if(lot > maxLot) lot = maxLot;
@@ -889,25 +910,20 @@ bool ExecuteHardGuardedOrder(int dir, double slPx, double tpPx, double reqRiskPc
       allowedRisk = remainingBudget;
 
    double entryPx = (dir > 0) ? ask : bid;
+   if(entryPx <= 0.0 || bid <= 0.0 || ask <= 0.0) return false;
    double slDist  = (dir > 0) ? (entryPx - slPx) : (slPx - entryPx);
    double minStp  = GetMinStopDist();
    if(slDist <= minStp) return false;
 
-   bool useFixedTp = (tpPx > 0.0);
-   double tpDist = useFixedTp ? ((dir > 0) ? (tpPx - entryPx) : (entryPx - tpPx)) : 0.0;
-   if(useFixedTp)
-   {
-      if(tpDist <= minStp) return false;
-      if((tpDist / slDist) < InpMinRR - 0.01)
-      {
-         tpDist = slDist * MathMax(InpMinRR, 1.80);
-         tpPx   = (dir > 0) ? (entryPx + tpDist) : (entryPx - tpDist);
-      }
-   }
+   // Mandatory Hard SL + Hard TP on EVERY broker order (in Turbo runner mode, safety TP = 8.0R so Trail still leads!)
+   double tpDist = (tpPx > 0.0) ? ((dir > 0) ? (tpPx - entryPx) : (entryPx - tpPx)) : (slDist * 8.0);
+   if(tpDist <= minStp || (tpDist / slDist) < InpMinRR - 0.01)
+      tpDist = slDist * MathMax(InpMinRR, 1.80);
+   tpPx = (dir > 0) ? (entryPx + tpDist) : (entryPx - tpDist);
 
    double actualRisk = 0.0;
    bool rejected = false;
-   double lot = ComputeCappedLot(slDist, allowedRisk, actualRisk, rejected);
+   double lot = ComputeCappedLot(dir, entryPx, slDist, allowedRisk, actualRisk, rejected);
    if(rejected || lot <= 0.0)
    {
       g_hudAiAction = "SKIP";
@@ -917,14 +933,18 @@ bool ExecuteHardGuardedOrder(int dir, double slPx, double tpPx, double reqRiskPc
 
    int digits = (int)SymbolInfoInteger(_Symbol, SYMBOL_DIGITS);
    double nSl = NormalizeDouble(slPx, digits);
-   double nTp = useFixedTp ? NormalizeDouble(tpPx, digits) : 0.0;
+   double nTp = NormalizeDouble(tpPx, digits);
    string cmt = StringFormat("AQ_TURBO_%s_%s_#%d", (dir > 0 ? "BUY" : "SELL"), tierLbl, openCnt + 1);
+
+   // Pre-Order Idempotency Lock: record bar_time BEFORE firing order to guarantee zero duplicate entries!
+   g_lastEntryBarTime = curBarT;
+   if(!g_isTester)
+      GlobalVariableSet(StringFormat("AQ_SMCAI_%I64d_%s_LASTBAR", InpMagicNumber, SanitizeId(_Symbol)), (double)curBarT);
 
    bool ok = (dir > 0) ? g_trade.Buy(lot, _Symbol, 0.0, nSl, nTp, cmt)
                        : g_trade.Sell(lot, _Symbol, 0.0, nSl, nTp, cmt);
    if(ok)
    {
-      g_lastEntryBarTime = curBarT;
       ulong newTk = g_trade.ResultOrder();
       ulong postTks[];
       int postCnt = GetOurPositions(postTks);
@@ -1007,18 +1027,19 @@ void DrawSmcZonesOnChart()
    else { ObjectDelete(0, bosLine); ObjectDelete(0, bosLbl); }
 }
 
-void SetHudRow(int idx, int boxX, int yPos, const string text, color col, int fontSize = 9)
+void SetHudRow(int idx, int textX, int yPos, const string text, color col, int fontSize = 9)
 {
    string name = HUD_PREFIX + "L" + IntegerToString(idx);
    if(ObjectFind(0, name) < 0)
    {
       ObjectCreate(0, name, OBJ_LABEL, 0, 0, 0);
       ObjectSetInteger(0, name, OBJPROP_CORNER, CORNER_LEFT_UPPER);
+      ObjectSetInteger(0, name, OBJPROP_BACK, false);
       ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
       ObjectSetInteger(0, name, OBJPROP_HIDDEN, true);
       ObjectSetInteger(0, name, OBJPROP_ZORDER, 2);
    }
-   ObjectSetInteger(0, name, OBJPROP_XDISTANCE, boxX + 14);
+   ObjectSetInteger(0, name, OBJPROP_XDISTANCE, textX);
    ObjectSetInteger(0, name, OBJPROP_YDISTANCE, yPos);
    ObjectSetString(0, name, OBJPROP_FONT, "Tahoma");
    ObjectSetInteger(0, name, OBJPROP_FONTSIZE, fontSize);
@@ -1031,16 +1052,25 @@ void RenderDarkThaiHud()
 {
    if(!InpShowDarkHud || (g_isTester && !g_isVisual)) return;
 
-   int boxX = 14;
-   int boxY = 34;   // Clears MT5 top-left OHLC header cleanly
-   int boxW = 500;
-   int boxH = 250;
+   // High-DPI aware scaling (clean at 96 / 120 / 144 / 192 DPI) + chart candles stay BEHIND HUD
+   double dpi = MathMax(1.0, (double)TerminalInfoInteger(TERMINAL_SCREEN_DPI) / 96.0);
+   ChartSetInteger(0, CHART_FOREGROUND, false);
+
+   int boxX   = (int)MathRound(14.0 * dpi);
+   int boxY   = (int)MathRound(34.0 * dpi);
+   int boxW   = (int)MathRound(520.0 * dpi);
+   int rowGap = (int)MathRound(24.0 * dpi);
+   int sepOff = (int)MathRound(34.0 * dpi);
+   int topOff = (int)MathRound(44.0 * dpi);
+   int boxH   = topOff + rowGap * 8 + (int)MathRound(18.0 * dpi);
+   int textX  = boxX + (int)MathRound(14.0 * dpi);
 
    string bg = HUD_PREFIX + "BG";
    if(ObjectFind(0, bg) < 0)
    {
       ObjectCreate(0, bg, OBJ_RECTANGLE_LABEL, 0, 0, 0);
       ObjectSetInteger(0, bg, OBJPROP_CORNER, CORNER_LEFT_UPPER);
+      ObjectSetInteger(0, bg, OBJPROP_BACK, false);
       ObjectSetInteger(0, bg, OBJPROP_BORDER_TYPE, BORDER_FLAT);
       ObjectSetInteger(0, bg, OBJPROP_SELECTABLE, false);
       ObjectSetInteger(0, bg, OBJPROP_HIDDEN, true);
@@ -1058,14 +1088,15 @@ void RenderDarkThaiHud()
    {
       ObjectCreate(0, sep, OBJ_RECTANGLE_LABEL, 0, 0, 0);
       ObjectSetInteger(0, sep, OBJPROP_CORNER, CORNER_LEFT_UPPER);
+      ObjectSetInteger(0, sep, OBJPROP_BACK, false);
       ObjectSetInteger(0, sep, OBJPROP_BORDER_TYPE, BORDER_FLAT);
       ObjectSetInteger(0, sep, OBJPROP_SELECTABLE, false);
       ObjectSetInteger(0, sep, OBJPROP_HIDDEN, true);
       ObjectSetInteger(0, sep, OBJPROP_ZORDER, 1);
    }
-   ObjectSetInteger(0, sep, OBJPROP_XDISTANCE, boxX + 12);
-   ObjectSetInteger(0, sep, OBJPROP_YDISTANCE, boxY + 34);
-   ObjectSetInteger(0, sep, OBJPROP_XSIZE, boxW - 24);
+   ObjectSetInteger(0, sep, OBJPROP_XDISTANCE, boxX + (int)MathRound(12.0 * dpi));
+   ObjectSetInteger(0, sep, OBJPROP_YDISTANCE, boxY + sepOff);
+   ObjectSetInteger(0, sep, OBJPROP_XSIZE, boxW - (int)MathRound(24.0 * dpi));
    ObjectSetInteger(0, sep, OBJPROP_YSIZE, 1);
    ObjectSetInteger(0, sep, OBJPROP_BGCOLOR, C'51,65,85');
    ObjectSetInteger(0, sep, OBJPROP_BORDER_COLOR, C'51,65,85');
@@ -1121,15 +1152,15 @@ void RenderDarkThaiHud()
                : "ออเดอร์: ว่าง (0 ไม้ | ซ้อนไม่จำกัดเมื่อถูกทาง)";
    color posCol = (openCnt == 0) ? C'148,163,184' : ((totalFloat >= 0.0) ? C'74,222,128' : C'248,113,113');
 
-   SetHudRow(0, boxX, boxY + 10,  l0, C'245,196,81',  10);
-   SetHudRow(1, boxX, boxY + 44,  l1, C'226,232,240', 9);
-   SetHudRow(2, boxX, boxY + 68,  l2, C'186,230,253', 9);
-   SetHudRow(3, boxX, boxY + 92,  l3, C'167,243,208', 9);
-   SetHudRow(4, boxX, boxY + 116, l4, C'196,181,253', 9);
-   SetHudRow(5, boxX, boxY + 140, l5, (g_newsBlockedNow ? C'251,146,60' : C'134,239,172'), 9);
-   SetHudRow(6, boxX, boxY + 164, l6, ((g_dailyHalted || inCd) ? C'248,113,113' : C'203,213,225'), 9);
-   SetHudRow(7, boxX, boxY + 188, l7, C'250,204,21',  9);
-   SetHudRow(8, boxX, boxY + 214, l8, posCol,         9);
+   SetHudRow(0, textX, boxY + (int)MathRound(10.0 * dpi), l0, C'245,196,81',  10);
+   SetHudRow(1, textX, boxY + topOff + rowGap * 0,        l1, C'226,232,240', 9);
+   SetHudRow(2, textX, boxY + topOff + rowGap * 1,        l2, C'186,230,253', 9);
+   SetHudRow(3, textX, boxY + topOff + rowGap * 2,        l3, C'167,243,208', 9);
+   SetHudRow(4, textX, boxY + topOff + rowGap * 3,        l4, C'196,181,253', 9);
+   SetHudRow(5, textX, boxY + topOff + rowGap * 4,        l5, (g_newsBlockedNow ? C'251,146,60' : C'134,239,172'), 9);
+   SetHudRow(6, textX, boxY + topOff + rowGap * 5,        l6, ((g_dailyHalted || inCd) ? C'248,113,113' : C'203,213,225'), 9);
+   SetHudRow(7, textX, boxY + topOff + rowGap * 6,        l7, C'250,204,21',  9);
+   SetHudRow(8, textX, boxY + topOff + rowGap * 7,        l8, posCol,         9);
    ChartRedraw(0);
 }
 
@@ -1203,6 +1234,11 @@ int OnInit()
 
    g_trade.SetExpertMagicNumber(InpMagicNumber);
    g_trade.SetDeviationInPoints(50);
+   g_trade.SetTypeFillingBySymbol(_Symbol);
+
+   string gvBar = StringFormat("AQ_SMCAI_%I64d_%s_LASTBAR", InpMagicNumber, SanitizeId(_Symbol));
+   if(!g_isTester && GlobalVariableCheck(gvBar))
+      g_lastEntryBarTime = (datetime)GlobalVariableGet(gvBar);
 
    g_hM5Ema20  = iMA(_Symbol, PERIOD_M5,  20, 0, MODE_EMA, PRICE_CLOSE);
    g_hM5Ema50  = iMA(_Symbol, PERIOD_M5,  50, 0, MODE_EMA, PRICE_CLOSE);

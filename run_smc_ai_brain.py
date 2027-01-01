@@ -104,6 +104,11 @@ def run_training() -> None:
     print(f"\nReport written -> {REPORT_PATH}")
 
 
+def _clean_field(text: str, max_len: int = 160) -> str:
+    cleaned = text.replace("\r", " ").replace("\n", " ").replace("\t", " ").strip()
+    return cleaned[:max_len]
+
+
 def _write_signal_atomic(out_dir: Path, symbol: str, dec: AutonomousDecision) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     safe_sym = symbol.replace("/", "_").replace(" ", "_")
@@ -125,11 +130,11 @@ def _write_signal_atomic(out_dir: Path, symbol: str, dec: AutonomousDecision) ->
             f"prob_buy={dec.prob_buy:.4f}",
             f"prob_sell={dec.prob_sell:.4f}",
             f"prob_hold={dec.prob_hold:.4f}",
-            f"top_shap={dec.top_shap_summary.replace(chr(10), ' ')}",
+            f"top_shap={_clean_field(dec.top_shap_summary, 120)}",
             f"news_blackout={1 if dec.news_blackout else 0}",
-            f"news_reason={dec.news_reason.replace(chr(10), ' ')}",
-            f"engine={dec.engine_used}",
-            f"reason_th={dec.reason_th.replace(chr(10), ' ')}",
+            f"news_reason={_clean_field(dec.news_reason, 120)}",
+            f"engine={_clean_field(dec.engine_used, 48)}",
+            f"reason_th={_clean_field(dec.reason_th, 140)}",
         ]
     ) + "\n"
     tmp.write_text(payload, encoding="utf-8")
@@ -171,74 +176,81 @@ def run_live_bridge(symbols: list[str], interval_sec: int = 15) -> None:
 
     try:
         while True:
-            news_state = news_guard.poll_live(allow_network=True)
+            try:
+                news_state = news_guard.poll_live(allow_network=True)
+            except Exception as exc:
+                print(f"[{datetime.now().strftime('%H:%M:%S')}] News poll error (fail-safe): {exc}")
+                news_state = news_guard.poll_live(allow_network=False)
             for sym in symbols:
-                mt5.symbol_select(sym, True)
-                tick = mt5.symbol_info_tick(sym)
-                if tick is None or tick.bid <= 0:
-                    continue
-                spread_px = max(0.0, float(tick.ask - tick.bid))
+                try:
+                    mt5.symbol_select(sym, True)
+                    tick = mt5.symbol_info_tick(sym)
+                    if tick is None or tick.bid <= 0 or tick.ask <= 0:
+                        continue
+                    spread_px = max(0.0, float(tick.ask - tick.bid))
 
-                def _pull(tf_const: int, count: int) -> pd.DataFrame:
-                    rates = mt5.copy_rates_from_pos(sym, tf_const, 1, count)  # shift=1 -> strictly CLOSED bars!
-                    if rates is None or len(rates) == 0:
-                        return pd.DataFrame()
-                    df = pd.DataFrame(rates)[["time", "open", "high", "low", "close"]].copy()
-                    df["spread_open"] = spread_px
-                    df["spread_mean"] = spread_px
-                    return df
+                    def _pull(tf_const: int, count: int) -> pd.DataFrame:
+                        rates = mt5.copy_rates_from_pos(sym, tf_const, 1, count)  # shift=1 -> strictly CLOSED bars!
+                        if rates is None or len(rates) == 0:
+                            return pd.DataFrame()
+                        df = pd.DataFrame(rates)[["time", "open", "high", "low", "close"]].copy()
+                        df["spread_open"] = spread_px
+                        df["spread_mean"] = spread_px
+                        return df
 
-                m5 = _pull(mt5.TIMEFRAME_M5, 360)
-                m15 = _pull(mt5.TIMEFRAME_M15, 240)
-                h1 = _pull(mt5.TIMEFRAME_H1, 180)
-                d1 = _pull(mt5.TIMEFRAME_D1, 60)
-                if len(m15) < 80 or len(h1) < 60:
-                    continue
+                    m5 = _pull(mt5.TIMEFRAME_M5, 360)
+                    m15 = _pull(mt5.TIMEFRAME_M15, 240)
+                    h1 = _pull(mt5.TIMEFRAME_H1, 180)
+                    d1 = _pull(mt5.TIMEFRAME_D1, 60)
+                    if len(m15) < 80 or len(h1) < 60:
+                        continue
 
-                X, ctx = build_smc_feature_matrix(m5_df=m5, m15_df=m15, h1_df=h1, d1_df=d1)
-                asset = _canonical_asset(sym)
-                ml_pred = models[asset].predict_with_shap(X[-1])
-                smc_snap = extract_latest_smc_snapshot(m15, sym, "M15")
+                    X, ctx = build_smc_feature_matrix(m5_df=m5, m15_df=m15, h1_df=h1, d1_df=d1)
+                    asset = _canonical_asset(sym)
+                    ml_pred = models[asset].predict_with_shap(X[-1])
+                    smc_snap = extract_latest_smc_snapshot(m15, sym, "M15")
 
-                # Inspect live MT5 position for this symbol (if any) so AI can decide HOLD / CLOSE
-                open_pos: LivePositionState | None = None
-                positions = mt5.positions_get(symbol=sym) or []
-                for p in positions:
-                    if p.magic in (202651, 202652):
-                        sl_d = abs(p.price_open - p.sl) if p.sl > 0 else max(smc_snap.atr14 * 1.5, 1e-4)
-                        r_now = ((p.price_current - p.price_open) if p.type == 0 else (p.price_open - p.price_current)) / sl_d
-                        held = max(1, int((time.time() - p.time) // 900))
-                        open_pos = LivePositionState(
-                            ticket=int(p.ticket),
-                            side="BUY" if p.type == 0 else "SELL",
-                            open_price=float(p.price_open),
-                            current_price=float(p.price_current),
-                            sl=float(p.sl),
-                            tp=float(p.tp),
-                            floating_pnl=float(p.profit),
-                            r_multiple=round(r_now, 2),
-                            held_bars=held,
-                        )
-                        break
+                    # Inspect live MT5 position for this symbol (if any) so AI can decide HOLD / CLOSE
+                    open_pos: LivePositionState | None = None
+                    positions = mt5.positions_get(symbol=sym) or []
+                    for p in positions:
+                        if p.magic in (202651, 202652):
+                            sl_d = abs(p.price_open - p.sl) if p.sl > 0 else max(smc_snap.atr14 * 1.5, 1e-4)
+                            r_now = ((p.price_current - p.price_open) if p.type == 0 else (p.price_open - p.price_current)) / sl_d
+                            held = max(1, int((time.time() - p.time) // 900))
+                            open_pos = LivePositionState(
+                                ticket=int(p.ticket),
+                                side="BUY" if p.type == 0 else "SELL",
+                                open_price=float(p.price_open),
+                                current_price=float(p.price_current),
+                                sl=float(p.sl),
+                                tp=float(p.tp),
+                                floating_pnl=float(p.profit),
+                                r_multiple=round(r_now, 2),
+                                held_bars=held,
+                            )
+                            break
 
-                dec = brain.decide(
-                    symbol=sym,
-                    price=float(tick.bid),
-                    spread_px=spread_px,
-                    atr_m15=smc_snap.atr14,
-                    smc_m15=smc_snap,
-                    h1_bias=int(ctx["h1_bias"][-1]),
-                    d1_bias=int(ctx["d1_bias"][-1]),
-                    ml_pred=ml_pred,
-                    news_state=news_state,
-                    open_position=open_pos,
-                    allow_gemini=True,
-                )
-                _write_signal_atomic(MT5_COMMON_AI_DIR, sym, dec)
-                print(
-                    f"[{datetime.now().strftime('%H:%M:%S')}] {sym} -> {dec.action} (Risk {dec.risk_pct:.2f}% | "
-                    f"ML B:{dec.prob_buy*100:.0f}% S:{dec.prob_sell*100:.0f}% | {dec.engine_used}) {dec.reason_th}"
-                )
+                    dec = brain.decide(
+                        symbol=sym,
+                        price=float(tick.bid),
+                        spread_px=spread_px,
+                        atr_m15=smc_snap.atr14,
+                        smc_m15=smc_snap,
+                        h1_bias=int(ctx["h1_bias"][-1]),
+                        d1_bias=int(ctx["d1_bias"][-1]),
+                        ml_pred=ml_pred,
+                        news_state=news_state,
+                        open_position=open_pos,
+                        allow_gemini=True,
+                    )
+                    _write_signal_atomic(MT5_COMMON_AI_DIR, sym, dec)
+                    print(
+                        f"[{datetime.now().strftime('%H:%M:%S')}] {sym} -> {dec.action} (Risk {dec.risk_pct:.2f}% | "
+                        f"ML B:{dec.prob_buy*100:.0f}% S:{dec.prob_sell*100:.0f}% | {dec.engine_used}) {dec.reason_th}"
+                    )
+                except Exception as exc:
+                    print(f"[{datetime.now().strftime('%H:%M:%S')}] {sym} poll error (fail-safe skip): {exc}")
             time.sleep(max(5, interval_sec))
     finally:
         mt5.shutdown()
