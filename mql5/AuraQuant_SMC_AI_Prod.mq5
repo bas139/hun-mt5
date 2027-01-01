@@ -1112,6 +1112,51 @@ void ClearVisualObjects()
    }
 }
 
+void RefreshLiveHudAnalysis()
+{
+   double m5e20=0, m5e50=0, m15e20=0, m15e50=0, h1e20=0, h1e50=0, h1Adx=0;
+   double h4e20=0, h4e50=0, h4e100=0, d1e10=0, d1e20=0;
+   ReadBuf(g_hM5Ema20,  1, m5e20);  ReadBuf(g_hM5Ema50,  1, m5e50);
+   ReadBuf(g_hM15Ema20, 1, m15e20); ReadBuf(g_hM15Ema50, 1, m15e50);
+   ReadBuf(g_hH1Ema20,  1, h1e20);  ReadBuf(g_hH1Ema50,  1, h1e50);
+   ReadBuf(g_hH1Adx14,  1, h1Adx);
+   ReadBuf(g_hH4Ema20,  1, h4e20);  ReadBuf(g_hH4Ema50,  1, h4e50); ReadBuf(g_hH4Ema100, 1, h4e100);
+   ReadBuf(g_hD1Ema10,  1, d1e10);  ReadBuf(g_hD1Ema20,  1, d1e20);
+
+   int bD1  = (d1e10 > d1e20) ? 1 : -1;
+   int bH4  = (h4e20 > h4e50 && h4e50 > h4e100) ? 1 : ((h4e20 < h4e50 && h4e50 < h4e100) ? -1 : 0);
+   int bH1  = (h1e20 > h1e50) ? 1 : -1;
+   int bM15 = (m15e20 > m15e50) ? 1 : -1;
+   int bM5  = (m5e20 > m5e50) ? 1 : -1;
+
+   g_hudBiasText = StringFormat("H4:%s H1:%s M15:%s M5:%s | ADX:%.0f",
+                                (bH4 > 0 ? "UP" : (bH4 < 0 ? "DN" : "MIX")),
+                                (bH1 > 0 ? "UP" : "DN"),
+                                (bM15 > 0 ? "UP" : "DN"),
+                                (bM5 > 0 ? "UP" : "DN"), h1Adx);
+
+   if(StringFind(g_hudAiReason, "กำลังวิเคราะห์") == 0)
+   {
+      if(InpEnableTurboM5)
+      {
+         if(bH4 == 0)
+            g_hudAiReason = "วิเคราะห์แล้ว: H4 ยังไม่เรียงเทรนด์ (รอ H4 ชัดก่อนยิง)";
+         else if(bH4 != bH1)
+            g_hudAiReason = StringFormat("วิเคราะห์แล้ว: H4(%s) ขัดกับ H1(%s) -> รอเทรนด์ตรงกัน!",
+                                         (bH4 > 0 ? "UP" : "DN"), (bH1 > 0 ? "UP" : "DN"));
+         else if(bH1 != bM15)
+            g_hudAiReason = "วิเคราะห์แล้ว: รอ M15 เรียงทางเดียวกับ H4+H1";
+         else
+            g_hudAiReason = "วิเคราะห์แล้ว: เทรนด์ H4+H1+M15 ตรงกัน! รอแท่ง M5 ปิดย่อคม...";
+      }
+      else if(g_aiSig.fresh)
+      {
+         g_hudAiAction = g_aiSig.action;
+         g_hudAiReason = g_aiSig.reason_th;
+      }
+   }
+}
+
 //+------------------------------------------------------------------+
 //| Expert Lifecycle                                                 |
 //+------------------------------------------------------------------+
@@ -1165,6 +1210,8 @@ int OnInit()
    UpdateBreakersState();
    ComputeClosedBarSmcM15();
    ReadAiBridgeSignal();
+   g_newsBlockedNow = CheckHardNewsBlackout(g_newsReasonNow);
+   RefreshLiveHudAnalysis();
    DrawSmcZonesOnChart();
    RenderDarkThaiHud();
    g_lastM15BarTime = iTime(_Symbol, PERIOD_M15, 0);
@@ -1202,6 +1249,7 @@ void OnTimer()
    ReadAiBridgeSignal();
    UpdateBreakersState();
    g_newsBlockedNow = CheckHardNewsBlackout(g_newsReasonNow);
+   RefreshLiveHudAnalysis();
    RenderDarkThaiHud();
 }
 
