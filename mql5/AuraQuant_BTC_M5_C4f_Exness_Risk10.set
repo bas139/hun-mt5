@@ -1,0 +1,26 @@
+; AuraQuant_BTC_M5_C4f_Prod v1.00 — Exness MT5 (BTCUSDm / BTCUSDc) Risk 1.0% Preset
+; Validated on Official Exness BTCUSDm Real Bid/Ask Ticks:
+;   Train (2025-11..2026-08): PF 1.458 | +25.2R | Max DD 9.9R
+;   OOS   (2026-09..2026-12): PF 1.830 | +17.5R | Max DD 6.3R (Harsh +$25 slip PF 1.808)
+; Attach STRICTLY to PERIOD_M5 chart on BTCUSDm or BTCUSDc (Exness UTC+0 server).
+InpRiskPercent=1.00
+InpMaxLotSize=1.00
+InpMaxRiskOvershootMult=1.25
+InpMagicNumber=202641
+InpAllowLiveAccount=false
+InpSessionStartHour=7
+InpSessionEndHour=20
+InpWeekdaysOnly=true
+InpMinH1Adx=20.0
+InpSlH1AtrMult=1.20
+InpTrailStartR=1.00
+InpTrailH1AtrMult=2.00
+InpMaxHoldBars=288
+InpMinSlUsd=150.0
+InpMaxSpreadSlRatio=0.20
+InpEmergencyMaxSpreadUSD=80.0
+InpEnableHeartbeat=true
+InpPushNotifyMobile=true
+InpPushOnTrailMove=false
+InpShowHud=true
+InpLogParityEvents=true
