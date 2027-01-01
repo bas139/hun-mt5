@@ -347,7 +347,7 @@ class TradingBotEngine:
             tf,
             bars=bars,
             prefer_mt5=(self.config.execution_mode == "mt5"),
-            cache_ttl=10.0,
+            cache_ttl=3.0,
         )
         if df.empty:
             return {"symbol": sym, "timeframe": tf, "candles": [], "data_source": data_source}

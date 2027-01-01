@@ -699,8 +699,8 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
   );
 
-  // Periodic chart refresh
+  // Real-time chart refresh (every 5s)
   setInterval(() => {
     loadMarket();
-  }, 15000);
+  }, 5000);
 });
