@@ -68,7 +68,7 @@ class AutonomousSMCBrain:
         self,
         *,
         gemini_api_key: str | None = None,
-        gemini_model: str = "gemini-2.5-flash",
+        gemini_model: str = "gemini-3.5-flash-lite",
         max_spread_atr_ratio: float = 0.15,
         min_rr: float = 1.50,
         max_risk_cap_pct: float = 1.50,
@@ -115,7 +115,7 @@ class AutonomousSMCBrain:
             return None
         url = (
             f"https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{self.gemini_model}:generateContent?key={self.gemini_api_key}"
+            f"{self.gemini_model}:generateContent"
         )
         system_inst = (
             "You are a strict risk-first quantitative trading risk committee. "
@@ -126,7 +126,7 @@ class AutonomousSMCBrain:
         )
         body = {
             "system_instruction": {"parts": [{"text": system_inst}]},
-            "contents": [{"parts": [{"text": json.dumps(prompt_payload, ensure_ascii=False)}]}],
+            "contents": [{"role": "user", "parts": [{"text": json.dumps(prompt_payload, ensure_ascii=False)}]}],
             "generationConfig": {
                 "temperature": 0.1,
                 "responseMimeType": "application/json",
@@ -136,7 +136,10 @@ class AutonomousSMCBrain:
             req = urllib.request.Request(
                 url,
                 data=json.dumps(body).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
+                headers={
+                    "Content-Type": "application/json",
+                    "x-goog-api-key": self.gemini_api_key,
+                },
                 method="POST",
             )
             with urllib.request.urlopen(req, timeout=6.0) as resp:
