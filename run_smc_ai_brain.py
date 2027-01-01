@@ -133,7 +133,18 @@ def _write_signal_atomic(out_dir: Path, symbol: str, dec: AutonomousDecision) ->
         ]
     ) + "\n"
     tmp.write_text(payload, encoding="utf-8")
-    tmp.replace(target)
+    for _ in range(6):
+        try:
+            tmp.replace(target)
+            return target
+        except PermissionError:
+            time.sleep(0.05)
+    # Fallback direct overwrite if MT5 holds a transient share-read handle
+    try:
+        target.write_text(payload, encoding="utf-8")
+        tmp.unlink(missing_ok=True)
+    except PermissionError:
+        pass
     return target
 
 
@@ -237,7 +248,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="AuraQuant SMC-AI Calibrated ML & Live Bridge")
     parser.add_argument("--train", action="store_true", help="Train & calibrate XAUUSD & BTCUSD models on real ticks")
     parser.add_argument("--live", action="store_true", help="Run live MT5 Spot -> Common/Files/aq_smc_ai bridge")
-    parser.add_argument("--symbols", type=str, default="XAUUSDm,BTCUSDm", help="Comma-separated MT5 symbols for --live")
+    parser.add_argument("--symbols", type=str, default="XAUUSDm,BTCUSDm,XAUUSDc,BTCUSDc", help="Comma-separated MT5 symbols for --live")
     parser.add_argument("--interval", type=int, default=15, help="Poll interval seconds for --live")
     args = parser.parse_args()
 
