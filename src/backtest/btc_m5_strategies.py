@@ -17,11 +17,8 @@ Execution model (identical to MetaTrader 5):
 
 from __future__ import annotations
 
-import csv
-import io
 import zipfile
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable
 
@@ -42,31 +39,11 @@ class BtcSpreadSummary:
     max_spread: float
 
 
-def _fast_parse_epoch_sec(ts_str: str) -> int:
-    s = ts_str.strip()
-    if s.endswith("Z"):
-        s = s[:-1]
-    if "T" in s:
-        s = s.replace("T", " ")
-    dot_pos = s.find(".")
-    base = s[:dot_pos] if dot_pos != -1 else s
-    dt = datetime(
-        int(base[0:4]),
-        int(base[5:7]),
-        int(base[8:10]),
-        int(base[11:13]),
-        int(base[14:16]),
-        int(base[17:19]),
-        tzinfo=timezone.utc,
-    )
-    return int(dt.timestamp())
-
-
 def resample_exness_ticks_to_m5(
     zip_paths: Iterable[Path],
     cache_csv: Path | None = None,
 ) -> pd.DataFrame:
-    """Stream Exness monthly tick zips directly into M5 BID OHLC + real spread columns.
+    """Fast chunked Pandas C-engine resampler: Exness monthly tick zips -> M5 BID OHLC + real spreads.
 
     Columns: `time` (UTC epoch sec, bar open), `open`, `high`, `low`, `close`,
     `tick_volume`, `spread_open`, `spread_close`, `spread_mean`, `spread_max`.
@@ -76,7 +53,7 @@ def resample_exness_ticks_to_m5(
         if {"time", "open", "high", "low", "close", "spread_open", "spread_mean"}.issubset(df.columns):
             return df.sort_values("time").drop_duplicates("time").reset_index(drop=True)
 
-    rows: list[tuple[int, float, float, float, float, int, float, float, float, float]] = []
+    parts: list[pd.DataFrame] = []
 
     for zp in sorted(zip_paths):
         if not zp.exists():
@@ -86,91 +63,55 @@ def resample_exness_ticks_to_m5(
             if not csv_names:
                 continue
             with zf.open(csv_names[0], "r") as raw_f:
-                text_f = io.TextIOWrapper(raw_f, encoding="utf-8", errors="ignore", newline="")
-                reader = csv.reader(text_f)
-                header = next(reader, None)
-                ts_idx, bid_idx, ask_idx = 2, 3, 4
-                first_data = None
-                if header:
-                    low = [c.strip().lower() for c in header]
-                    for i, col in enumerate(low):
-                        if "time" in col or "date" in col:
-                            ts_idx = i
-                        elif col == "bid":
-                            bid_idx = i
-                        elif col == "ask":
-                            ask_idx = i
-                    if low and len(low) > ask_idx and low[ts_idx][:4].isdigit():
-                        first_data = header
-
-                cur_bucket = -1
-                o = h = l = c = 0.0
-                vol = 0
-                sp_open = sp_close = sp_sum = sp_max = 0.0
-
-                def _ingest(row: list[str]) -> None:
-                    nonlocal cur_bucket, o, h, l, c, vol, sp_open, sp_close, sp_sum, sp_max
-                    if len(row) <= ask_idx:
-                        return
-                    try:
-                        sec = _fast_parse_epoch_sec(row[ts_idx])
-                        bid = float(row[bid_idx])
-                        ask = float(row[ask_idx])
-                    except Exception:
-                        return
-                    if bid <= 0.0 or ask <= 0.0:
-                        return
-                    sp = max(0.0, ask - bid)
+                for chunk in pd.read_csv(
+                    raw_f,
+                    usecols=[2, 3, 4],
+                    names=["ts", "bid", "ask"],
+                    header=0,
+                    chunksize=1_500_000,
+                    dtype={"ts": "string", "bid": "float64", "ask": "float64"},
+                    on_bad_lines="skip",
+                ):
+                    chunk = chunk.dropna(subset=["ts", "bid", "ask"])
+                    chunk = chunk[(chunk["bid"] > 0.0) & (chunk["ask"] > 0.0)]
+                    if chunk.empty:
+                        continue
+                    dt_utc = pd.to_datetime(chunk["ts"], format="ISO8601", utc=True, errors="coerce")
+                    valid = dt_utc.notna()
+                    if not valid.all():
+                        chunk = chunk.loc[valid]
+                        dt_utc = dt_utc.loc[valid]
+                    if chunk.empty:
+                        continue
+                    sec = (dt_utc.astype("int64") // 1_000_000_000).to_numpy(dtype=np.int64)
                     bucket = (sec // 300) * 300
-                    if bucket != cur_bucket:
-                        if cur_bucket != -1 and vol > 0:
-                            rows.append(
-                                (cur_bucket, o, h, l, c, vol, sp_open, sp_close, sp_sum / vol, sp_max)
-                            )
-                        cur_bucket = bucket
-                        o = h = l = c = bid
-                        vol = 1
-                        sp_open = sp_close = sp_sum = sp_max = sp
-                    else:
-                        if bid > h:
-                            h = bid
-                        if bid < l:
-                            l = bid
-                        c = bid
-                        vol += 1
-                        sp_close = sp
-                        sp_sum += sp
-                        if sp > sp_max:
-                            sp_max = sp
+                    bid = chunk["bid"].to_numpy(dtype=np.float64)
+                    sp = np.maximum(0.0, chunk["ask"].to_numpy(dtype=np.float64) - bid)
+                    sub = pd.DataFrame({"time": bucket, "bid": bid, "sp": sp})
+                    agg = (
+                        sub.groupby("time", as_index=False, sort=False)
+                        .agg(
+                            open=("bid", "first"),
+                            high=("bid", "max"),
+                            low=("bid", "min"),
+                            close=("bid", "last"),
+                            tick_volume=("bid", "size"),
+                            spread_open=("sp", "first"),
+                            spread_close=("sp", "last"),
+                            spread_mean=("sp", "mean"),
+                            spread_max=("sp", "max"),
+                        )
+                    )
+                    parts.append(agg)
 
-                if first_data is not None:
-                    _ingest(first_data)
-                for row in reader:
-                    _ingest(row)
-                if cur_bucket != -1 and vol > 0:
-                    rows.append((cur_bucket, o, h, l, c, vol, sp_open, sp_close, sp_sum / vol, sp_max))
+    if not parts:
+        return pd.DataFrame(
+            columns=["time", "open", "high", "low", "close", "tick_volume", "spread_open", "spread_close", "spread_mean", "spread_max"]
+        )
 
-    df = pd.DataFrame(
-        rows,
-        columns=[
-            "time",
-            "open",
-            "high",
-            "low",
-            "close",
-            "tick_volume",
-            "spread_open",
-            "spread_close",
-            "spread_mean",
-            "spread_max",
-        ],
-    )
-    if df.empty:
-        return df
-
-    # Merge any bucket split across month boundaries safely
     df = (
-        df.sort_values("time")
+        pd.concat(parts, ignore_index=True)
+        .sort_values("time")
         .groupby("time", as_index=False)
         .agg(
             open=("open", "first"),

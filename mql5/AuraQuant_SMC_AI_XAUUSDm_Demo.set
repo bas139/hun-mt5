@@ -1,0 +1,34 @@
+; AuraQuant_SMC_AI_Prod v1.00 — XAUUSDm (Gold Spot) HARD DEMO LOCK Preset
+; Attach to XAUUSDm (or XAUUSDc) M15 chart in MT5 Demo account.
+InpHardDemoLock=true
+InpMagicNumber=202651
+InpRiskProbePct=0.25
+InpRiskNormalPct=0.50
+InpRiskHighPct=1.00
+InpMaxRiskCapPct=1.50
+InpMinRR=1.50
+InpDefaultRR=1.80
+InpDailyLossLimitPct=3.00
+InpConsecLossLimit=3
+InpCooldownMinutes=60
+InpMaxLotSize=2.00
+InpMaxRiskOvershootMult=1.25
+InpEnableUsdCalendar=true
+InpHighNewsWindowMin=30
+InpMedNewsWindowMin=15
+InpMaxSpreadAtrRatio=0.15
+InpBreakevenTriggerR=1.00
+InpBreakevenBufferR=0.05
+InpTrailTriggerR=1.20
+InpTrailM15AtrMult=1.20
+InpSwingLen=3
+InpMinFvgAtr=0.25
+InpObMaxAgeBars=48
+InpFvgMaxAgeBars=36
+InpAiBridgeFolder=aq_smc_ai
+InpMaxSignalAgeSec=180
+InpAllowNativeSmcFallback=true
+InpShowDarkHud=true
+InpDrawSmcZones=true
+InpPushNotifyMobile=true
+InpLogEvents=true
