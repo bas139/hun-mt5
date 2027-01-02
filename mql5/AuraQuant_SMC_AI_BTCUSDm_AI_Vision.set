@@ -1,0 +1,46 @@
+; AuraQuant_SMC_AI_Prod v1.22 — BTCUSDm AUTONOMOUS AI VISION + NUMERIC (Separate Magic 202653)
+; Runs Gemini Multimodal Chart PNG + Real-Time Closed-Bar OHLC/SMC/ML inside a Hard Risk Cage:
+;   - Evaluates every closed M5 bar via Python AI Vision Brain (signal_BTCUSDm.txt)
+;   - Separate Magic 202653 so it runs side-by-side with BTC TURBO T4 (Magic 202652) on Demo!
+;   - Hard Demo Lock 100%, Hard SL/TP (R:R >= 1.5), No Averaging Down, OpenRisk <= 3.0%, Daily -3%
+; Attach to a SECOND BTCUSDm M5 chart in MT5 Demo!
+InpHardDemoLock=true
+InpMagicNumber=202653
+InpMaxOpenPositions=0
+InpMaxTotalOpenRiskPct=3.00
+InpNoAveragingDown=true
+InpMinPyramidStepAtr=0.60
+InpMinMarginLevelPct=300.0
+InpRiskProbePct=0.25
+InpRiskNormalPct=0.50
+InpRiskHighPct=1.00
+InpMaxRiskCapPct=1.50
+InpMinRR=1.50
+InpDefaultRR=2.00
+InpDailyLossLimitPct=3.00
+InpConsecLossLimit=3
+InpCooldownMinutes=60
+InpMaxLotSize=2.00
+InpMaxRiskOvershootMult=1.25
+InpEnableTurboM5=false
+InpEnableUsdCalendar=true
+InpHighNewsWindowMin=30
+InpMedNewsWindowMin=15
+InpMaxSpreadAtrRatio=0.15
+InpBreakevenTriggerR=1.00
+InpBreakevenBufferR=0.05
+InpTrailTriggerR=1.20
+InpTrailM15AtrMult=2.00
+InpSwingLen=3
+InpMinFvgAtr=0.25
+InpObMaxAgeBars=48
+InpFvgMaxAgeBars=36
+InpAiBridgeFolder=aq_smc_ai
+InpMaxSignalAgeSec=180
+InpAiEvalTf=5
+InpAllowNativeSmcFallback=false
+InpAllowAiEarlyClose=true
+InpShowDarkHud=true
+InpDrawSmcZones=true
+InpPushNotifyMobile=true
+InpLogEvents=true

@@ -177,10 +177,17 @@ def test_mql5_smc_ai_prod_all_5_pillars_static_audit():
     assert "CHART_FOREGROUND, false" in src      # Candles never obscure HUD
     assert "OnChartEvent(" in src and 'HUD_PREFIX + "TOGGLE"' in src and "g_hudCollapsed" in src
     assert "EventKillTimer()" in src and "IndicatorRelease(" in src and "ClearVisualObjects()" in src
-    # v1.21 hardening: Turbo runner protection + broker-exact ComputeLossPerLot in portfolio open risk
+    # v1.21/v1.22 hardening: Turbo runner protection, OrderCalcProfit in OpenRisk, AI Vision real-time hook
     assert "InpAllowAiEarlyClose" in src
     assert "(InpAllowAiEarlyClose || g_aiSig.news_blackout)" in src
     assert "double lossPerLot = ComputeLossPerLot(dir, openPx, exposedDist);" in src
+    assert "InpAiEvalTf" in src and "VISION+NUM" in src and "g_lastBridgeBarTime" in src
+
+    vision_preset = (ROOT / "mql5" / "AuraQuant_SMC_AI_BTCUSDm_AI_Vision.set").read_text(encoding="utf-8")
+    assert re.search(r"InpHardDemoLock=true", vision_preset)
+    assert re.search(r"InpMagicNumber=202653", vision_preset)
+    assert re.search(r"InpEnableTurboM5=false", vision_preset)
+    assert re.search(r"InpAiEvalTf=5", vision_preset)
 
     assert re.search(r"InpHardDemoLock=true", xau) and re.search(r"InpMagicNumber=202651", xau) and re.search(r"InpMaxOpenPositions=0", xau)
     assert re.search(r"InpHardDemoLock=true", btc) and re.search(r"InpMagicNumber=202652", btc) and re.search(r"InpMaxOpenPositions=0", btc)
@@ -254,3 +261,84 @@ def test_v121_gemini_cache_pyramiding_hold_and_undated_rss():
     )
     assert dec1.action == "HOLD" and dec2.action == "HOLD"
     assert calls == ["MANAGE_OPEN_POSITION", "FLAT_ENTRY_DECISION"]  # second poll hit cache (0 extra calls)
+
+
+def test_v122_chart_vision_renderer_numeric_packet_and_risk_cage(tmp_path: Path):
+    """Verify v1.22 AI Vision+Numeric: PNG renderer, zero-lookahead packet, weekend/news/SL/anti-martingale guards."""
+    from src.ai.chart_vision import build_numeric_market_packet, render_dual_pane_chart_png
+
+    m5 = _make_synthetic_ohlc(300, base=85000.0)
+    m15 = _make_synthetic_ohlc(120, base=85000.0)
+    h1 = _make_synthetic_ohlc(100, base=85000.0)
+    snap = extract_latest_smc_snapshot(m15, "BTCUSDm", "M15")
+
+    # 1. Numeric packet + dual-pane PNG chart render cleanly and atomically
+    packet = build_numeric_market_packet(
+        symbol="BTCUSDm", m5_df=m5, m15_df=m15, h1_df=h1, d1_bias=1, smc_m15=snap, spread_px=12.0,
+    )
+    assert len(packet["m5_recent_closed"]) == 16
+    assert len(packet["m15_recent_closed"]) == 12
+    assert "h1_adx14" in packet["indicators"] and "smc_m15" in packet
+
+    chart_path = tmp_path / "latest_BTCUSDm.png"
+    png_bytes = render_dual_pane_chart_png(
+        symbol="BTCUSDm", m5_df=m5, m15_df=m15, smc_m15=snap, save_path=chart_path,
+    )
+    assert png_bytes[:8] == b"\x89PNG\r\n\x1a\n" and len(png_bytes) > 2000
+    assert chart_path.exists() and not chart_path.with_suffix(".tmp.png").exists()
+
+    # 2. Autonomous Vision + Numeric Risk Cage checks
+    brain = AutonomousSMCBrain(gemini_api_key="dummy-vision-key")
+    ml_pred = CalibratedPrediction(0.20, 0.30, 0.50, "BUY", 0.50, [("h1_adx14", 0.15)])
+    weekday_ts = 1799071200  # Monday 2027-01-04 14:00 UTC
+    saturday_ts = 1798898400  # Saturday 2027-01-02 14:00 UTC
+
+    # 2a. BTC Weekend hard block (cannot be bypassed by AI)
+    dec_wknd = brain.decide_autonomous_vision(
+        symbol="BTCUSDm", price=85000.0, spread_px=12.0, atr_m15=160.0, atr_h1=400.0,
+        bar_time=saturday_ts, smc_m15=snap, numeric_packet=packet, chart_png=png_bytes,
+        ml_pred=ml_pred, news_state=NewsGuardState(False, 0, "", []),
+        block_btc_weekend=True,
+    )
+    assert dec_wknd.action == "SKIP" and dec_wknd.engine_used == "HARD_GUARD"
+
+    # 2b. Mock Gemini Multimodal Vision returning aggressive BUY with tiny SL & huge risk -> Risk Cage clamps!
+    calls = []
+
+    def _fake_multimodal(payload, *, chart_png=None, system_inst=None):
+        calls.append((payload["mode"], chart_png is not None))
+        if payload["mode"] == "MANAGE_OPEN_POSITION":
+            return {"action": "PYRAMID", "risk_pct": 5.0, "sl_atr_mult": 0.2, "rr": 0.5, "setup": "PULL", "reason_th": "ซ้อนไม้"}
+        return {"action": "BUY", "risk_pct": 5.0, "sl_atr_mult": 0.3, "rr": 0.8, "setup": "OB_BOUNCE", "reason_th": "แท่งเขียวเด้ง OB"}
+
+    brain._call_gemini_verdict = _fake_multimodal  # type: ignore[method-assign]
+
+    dec_buy = brain.decide_autonomous_vision(
+        symbol="BTCUSDm", price=85000.0, spread_px=12.0, atr_m15=160.0, atr_h1=400.0,
+        bar_time=weekday_ts, smc_m15=snap, numeric_packet=packet, chart_png=png_bytes,
+        ml_pred=ml_pred, news_state=NewsGuardState(False, 0, "", []),
+        block_btc_weekend=True,
+    )
+    assert dec_buy.action == "BUY" and dec_buy.engine_used == "GEMINI_VISION+NUM"
+    assert dec_buy.risk_pct == 1.00  # clamped from 5.0% -> max allowed tier 1.00%
+    assert (dec_buy.entry_ref - dec_buy.stop_loss) >= 480.0 - 0.1  # >= 1.2 * H1 ATR (400)
+    assert dec_buy.rr_ratio >= 1.50  # clamped from 0.8 -> >= 1.50
+
+    # Second poll on same bar_time hits cache (0 extra Gemini calls)
+    dec_buy2 = brain.decide_autonomous_vision(
+        symbol="BTCUSDm", price=85000.0, spread_px=12.0, atr_m15=160.0, atr_h1=400.0,
+        bar_time=weekday_ts, smc_m15=snap, numeric_packet=packet, chart_png=png_bytes,
+        ml_pred=ml_pred, news_state=NewsGuardState(False, 0, "", []),
+        block_btc_weekend=True,
+    )
+    assert dec_buy2.action == "BUY" and len(calls) == 1 and calls[0][1] is True
+
+    # 2c. Anti-Martingale: Gemini asks to PYRAMID on losing position (-0.30R) -> downgraded to HOLD!
+    losing_pos = LivePositionState(303, "BUY", 85000.0, 84850.0, 84500.0, 86000.0, -50.0, -0.30, 2)
+    dec_nomart = brain.decide_autonomous_vision(
+        symbol="BTCUSDm", price=84850.0, spread_px=12.0, atr_m15=160.0, atr_h1=400.0,
+        bar_time=weekday_ts, smc_m15=snap, numeric_packet=packet, chart_png=png_bytes,
+        ml_pred=ml_pred, news_state=NewsGuardState(False, 0, "", []),
+        open_position=losing_pos, allow_pyramiding=True,
+    )
+    assert dec_nomart.action == "HOLD" and dec_nomart.risk_pct == 0.0

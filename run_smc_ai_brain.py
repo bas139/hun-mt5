@@ -18,6 +18,7 @@ from pathlib import Path
 import pandas as pd
 
 from src.ai.autonomous_brain import AutonomousDecision, AutonomousSMCBrain, LivePositionState
+from src.ai.chart_vision import build_numeric_market_packet, render_dual_pane_chart_png
 from src.ai.news_guard import BreakingNewsGuard
 from src.backtest.btc_m5_strategies import resample_exness_ticks_to_m5
 from src.ml.smc_calibrated_ml import (
@@ -35,6 +36,7 @@ REPORT_PATH = ROOT / "reports" / "smc_ai_calibrated_ml_report.md"
 MT5_COMMON_AI_DIR = Path(
     r"C:\Users\Admin\AppData\Roaming\MetaQuotes\Terminal\Common\Files\aq_smc_ai"
 )
+CHARTS_DIR = ROOT / "data" / "ai_charts"
 
 
 def _canonical_asset(symbol: str) -> str:
@@ -153,7 +155,13 @@ def _write_signal_atomic(out_dir: Path, symbol: str, dec: AutonomousDecision) ->
     return target
 
 
-def run_live_bridge(symbols: list[str], interval_sec: int = 15) -> None:
+def run_live_bridge(
+    symbols: list[str],
+    interval_sec: int = 10,
+    *,
+    mode: str = "vision",
+    allow_btc_weekend: bool = False,
+) -> None:
     import MetaTrader5 as mt5
 
     _load_dotenv_if_present()
@@ -171,7 +179,8 @@ def run_live_bridge(symbols: list[str], interval_sec: int = 15) -> None:
     brain = AutonomousSMCBrain()
     news_guard = BreakingNewsGuard(blackout_minutes=45, cache_ttl_sec=90)
     print(
-        f"AuraQuant SMC-AI Live Brain started | symbols={symbols} | gemini={'ON' if brain.gemini_api_key else 'OFF (Calibrated ML+SHAP)'} | out={MT5_COMMON_AI_DIR}"
+        f"AuraQuant SMC-AI Live Brain started | mode={mode.upper()} | symbols={symbols} | "
+        f"gemini={'ON (' + brain.gemini_model + ')' if brain.gemini_api_key else 'OFF (Calibrated ML+SHAP)'} | out={MT5_COMMON_AI_DIR}"
     )
 
     try:
@@ -207,6 +216,7 @@ def run_live_bridge(symbols: list[str], interval_sec: int = 15) -> None:
                     m5 = _pull(mt5.TIMEFRAME_M5, 360)
                     m15 = _pull(mt5.TIMEFRAME_M15, 240)
                     h1 = _pull(mt5.TIMEFRAME_H1, 180)
+                    h4 = _pull(mt5.TIMEFRAME_H4, 140)
                     d1 = _pull(mt5.TIMEFRAME_D1, 60)
                     if len(m15) < 80 or len(h1) < 60:
                         continue
@@ -216,13 +226,14 @@ def run_live_bridge(symbols: list[str], interval_sec: int = 15) -> None:
                     ml_pred = models[asset].predict_with_shap(X[-1])
                     smc_snap = extract_latest_smc_snapshot(m15, sym, "M15")
 
-                    # Inspect ALL live MT5 positions for this symbol (conservative worst-R selection
-                    # so anti-averaging-down & emergency escape never miss a losing pyramid leg).
+                    # Inspect ALL live MT5 positions managed by the AI Brain
+                    # (XAU=202651, BTC AI Vision=202653; never interfere with BTC TURBO T4 magic 202652!)
+                    ai_magics = (202651,) if "XAU" in sym.upper() else (202653,)
                     open_pos: LivePositionState | None = None
                     positions = mt5.positions_get(symbol=sym) or []
                     our_states: list[LivePositionState] = []
                     for p in positions:
-                        if p.magic in (202651, 202652):
+                        if p.magic in ai_magics:
                             sl_d = abs(p.price_open - p.sl) if p.sl > 0 else max(smc_snap.atr14 * 1.5, 1e-4)
                             r_now = ((p.price_current - p.price_open) if p.type == 0 else (p.price_open - p.price_current)) / sl_d
                             held = max(1, int((time.time() - p.time) // 900))
@@ -242,19 +253,62 @@ def run_live_bridge(symbols: list[str], interval_sec: int = 15) -> None:
                     if our_states:
                         open_pos = min(our_states, key=lambda st_p: st_p.r_multiple)
 
-                    dec = brain.decide(
-                        symbol=sym,
-                        price=float(tick.bid),
-                        spread_px=spread_px,
-                        atr_m15=smc_snap.atr14,
-                        smc_m15=smc_snap,
-                        h1_bias=int(ctx["h1_bias"][-1]),
-                        d1_bias=int(ctx["d1_bias"][-1]),
-                        ml_pred=ml_pred,
-                        news_state=news_state,
-                        open_position=open_pos,
-                        allow_gemini=True,
-                    )
+                    if mode == "vision":
+                        packet = build_numeric_market_packet(
+                            symbol=sym,
+                            m5_df=m5,
+                            m15_df=m15,
+                            h1_df=h1,
+                            h4_df=h4,
+                            d1_bias=int(ctx["d1_bias"][-1]),
+                            smc_m15=smc_snap,
+                            spread_px=spread_px,
+                        )
+                        mtf = packet["mtf_bias"]
+                        hdr = (
+                            f"{sym} | {packet['closed_bar_utc']} | H4:{mtf['h4']:+d} H1:{mtf['h1']:+d} M15:{mtf['m15']:+d} M5:{mtf['m5']:+d} "
+                            f"| ADX:{packet['indicators']['h1_adx14']:.0f} | Sp/ATR:{packet['spread_m15_atr_ratio']:.3f} "
+                            f"| ML B:{ml_pred.prob_buy*100:.0f}% S:{ml_pred.prob_sell*100:.0f}%"
+                        )
+                        chart_png = render_dual_pane_chart_png(
+                            symbol=sym,
+                            m5_df=m5,
+                            m15_df=m15,
+                            smc_m15=smc_snap,
+                            header_text=hdr,
+                            open_pos=open_pos.__dict__ if open_pos is not None else None,
+                            save_path=CHARTS_DIR / f"latest_{sym}.png",
+                        )
+                        eval_bar_time = int(m5["time"].iloc[-1]) if "BTC" in sym.upper() else int(m15["time"].iloc[-1])
+                        dec = brain.decide_autonomous_vision(
+                            symbol=sym,
+                            price=float(tick.bid),
+                            spread_px=spread_px,
+                            atr_m15=smc_snap.atr14,
+                            atr_h1=float(packet["indicators"]["h1_atr14"]),
+                            bar_time=eval_bar_time,
+                            smc_m15=smc_snap,
+                            numeric_packet=packet,
+                            chart_png=chart_png,
+                            ml_pred=ml_pred,
+                            news_state=news_state,
+                            open_position=open_pos,
+                            block_btc_weekend=not allow_btc_weekend,
+                        )
+                    else:
+                        dec = brain.decide(
+                            symbol=sym,
+                            price=float(tick.bid),
+                            spread_px=spread_px,
+                            atr_m15=smc_snap.atr14,
+                            smc_m15=smc_snap,
+                            h1_bias=int(ctx["h1_bias"][-1]),
+                            d1_bias=int(ctx["d1_bias"][-1]),
+                            ml_pred=ml_pred,
+                            news_state=news_state,
+                            open_position=open_pos,
+                            allow_gemini=True,
+                        )
                     _write_signal_atomic(MT5_COMMON_AI_DIR, sym, dec)
                     print(
                         f"[{datetime.now().strftime('%H:%M:%S')}] {sym} -> {dec.action} (Risk {dec.risk_pct:.2f}% | "
@@ -268,18 +322,20 @@ def run_live_bridge(symbols: list[str], interval_sec: int = 15) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="AuraQuant SMC-AI Calibrated ML & Live Bridge")
+    parser = argparse.ArgumentParser(description="AuraQuant SMC-AI Calibrated ML & Live Vision+Numeric Bridge")
     parser.add_argument("--train", action="store_true", help="Train & calibrate XAUUSD & BTCUSD models on real ticks")
     parser.add_argument("--live", action="store_true", help="Run live MT5 Spot -> Common/Files/aq_smc_ai bridge")
-    parser.add_argument("--symbols", type=str, default="XAUUSDm,BTCUSDm,XAUUSDc,BTCUSDc", help="Comma-separated MT5 symbols for --live")
-    parser.add_argument("--interval", type=int, default=15, help="Poll interval seconds for --live")
+    parser.add_argument("--mode", choices=["vision", "classic"], default="vision", help="AI decision mode (vision=Multimodal Chart+Numeric, classic=ML Gatekeeper)")
+    parser.add_argument("--symbols", type=str, default="BTCUSDm,XAUUSDm", help="Comma-separated MT5 symbols for --live")
+    parser.add_argument("--interval", type=int, default=10, help="Poll interval seconds for --live")
+    parser.add_argument("--allow-btc-weekend", action="store_true", help="Allow BTC autonomous AI evaluation on Sat/Sun (default: blocked)")
     args = parser.parse_args()
 
     if args.train:
         run_training()
     if args.live:
         syms = [s.strip() for s in args.symbols.split(",") if s.strip()]
-        run_live_bridge(syms, interval_sec=args.interval)
+        run_live_bridge(syms, interval_sec=args.interval, mode=args.mode, allow_btc_weekend=args.allow_btc_weekend)
     if not args.train and not args.live:
         parser.print_help()
 

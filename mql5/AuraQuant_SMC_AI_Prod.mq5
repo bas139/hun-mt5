@@ -14,12 +14,12 @@
 //|   - Dark Thai HUD + OB/FVG/BOS Zones + Instant Mobile Push       |
 //+------------------------------------------------------------------+
 #property copyright "AuraQuant MT5"
-#property version   "1.21"
+#property version   "1.22"
 #property strict
 
 #include <Trade\Trade.mqh>
 
-#define AQ_SMC_VERSION "SMC_AI_TURBO_1.21"
+#define AQ_SMC_VERSION "SMC_AI_TURBO_1.22"
 #define HUD_PREFIX     "AQ_SMCAI_HUD_"
 #define ZONE_PREFIX    "AQ_SMCAI_ZONE_"
 
@@ -79,6 +79,7 @@ input int    InpObMaxAgeBars          = 48;     // Max OB lifetime in M15 bars
 input int    InpFvgMaxAgeBars         = 36;     // Max FVG lifetime in M15 bars
 input string InpAiBridgeFolder        = "aq_smc_ai"; // Common\Files\aq_smc_ai\signal_{SYMBOL}.txt
 input int    InpMaxSignalAgeSec       = 180;    // Max bridge signal age (seconds)
+input ENUM_TIMEFRAMES InpAiEvalTf     = PERIOD_M15; // AI Vision/Bridge bar-close timeframe (M5 for BTC Vision | M15 for XAU)
 input bool   InpAllowNativeSmcFallback = true;  // If Python Brain offline, allow pure closed-bar SMC
 input bool   InpAllowAiEarlyClose     = false;  // true = allow AI early CLOSE on M15 BOS (XAU) | false = protect Turbo runners (news still active)
 
@@ -125,6 +126,7 @@ bool     g_isVisual           = false;
 datetime g_lastM15BarTime     = 0;
 datetime g_lastM5BarTime      = 0;
 datetime g_lastEntryBarTime   = 0;
+long     g_lastBridgeBarTime  = 0;
 
 PosTrack g_tracks[];
 
@@ -1133,7 +1135,9 @@ void RenderDarkThaiHud()
       if(ti >= 0 && g_tracks[ti].beLocked) beCnt++;
    }
 
-   string modeTag = InpEnableTurboM5 ? (InpTurboAllowBreak8 ? "TURBO T5" : "TURBO T4") : "SMC M15";
+   string modeTag = InpEnableTurboM5
+                    ? (InpTurboAllowBreak8 ? "TURBO T5" : "TURBO T4")
+                    : ((g_aiSig.fresh && StringFind(g_aiSig.engine, "VISION") >= 0) ? "AI VISION" : "SMC M15");
    string demoTag = InpHardDemoLock ? "DEMO LOCK" : "UNLOCKED";
 
    // Compact 1-line bar when folded -> hide separator & detail rows cleanly
@@ -1190,7 +1194,9 @@ void RenderDarkThaiHud()
                             (g_obConfirm ? "(CFM)" : (g_obRetest ? "(RET)" : "")),
                             (g_fvgDir > 0 ? "BULL" : (g_fvgDir < 0 ? "BEAR" : "-")));
 
-   string engShort = (StringFind(g_aiSig.engine, "GEMINI") >= 0) ? "GEMINI+ML" : "ML+SHAP";
+   string engShort = (StringFind(g_aiSig.engine, "VISION") >= 0)
+                     ? "VISION+NUM"
+                     : ((StringFind(g_aiSig.engine, "GEMINI") >= 0) ? "GEMINI+ML" : "ML+SHAP");
    string l4 = g_aiSig.fresh
                ? StringFormat("AI(%s): BUY %.0f%% | SELL %.0f%% | HOLD %.0f%%",
                               engShort, g_aiSig.prob_buy * 100.0, g_aiSig.prob_sell * 100.0, g_aiSig.prob_hold * 100.0)
@@ -1339,7 +1345,7 @@ int OnInit()
    g_lastM15BarTime = iTime(_Symbol, PERIOD_M15, 0);
    g_lastM5BarTime  = iTime(_Symbol, PERIOD_M5, 0);
 
-   if(!g_isTester) EventSetTimer(15);
+   if(!g_isTester) EventSetTimer(5);
    return INIT_SUCCEEDED;
 }
 
@@ -1371,6 +1377,31 @@ void OnTimer()
    ReadAiBridgeSignal();
    UpdateBreakersState();
    g_newsBlockedNow = CheckHardNewsBlackout(g_newsReasonNow);
+
+   // Real-Time Autonomous AI Vision+Numeric Execution Hook (Mode B: !InpEnableTurboM5)
+   // Fires immediately within <=5s once Python Gemini Vision finishes analyzing the newly closed bar,
+   // bounded by g_lastBridgeBarTime + GlobalVariable pre-order idempotency + all Hard Guards!
+   if(!InpEnableTurboM5 && IsDemoAccountEnforced() && g_aiSig.fresh && g_aiSig.bar_time > 0 &&
+      g_aiSig.bar_time != g_lastBridgeBarTime)
+   {
+      g_lastBridgeBarTime = g_aiSig.bar_time;
+      g_hudAiAction = g_aiSig.action;
+      g_hudAiReason = g_aiSig.reason_th;
+
+      ulong tks[];
+      int openCnt = GetOurPositions(tks);
+      if(openCnt > 0 && g_aiSig.action == "CLOSE" && (InpAllowAiEarlyClose || g_aiSig.news_blackout))
+      {
+         CloseAllOurPositions("AI_VISION_CLOSE: " + g_aiSig.reason_th);
+      }
+      else if(!g_newsBlockedNow && !g_dailyHalted && TimeCurrent() >= g_cooldownUntil &&
+              (g_aiSig.action == "BUY" || g_aiSig.action == "SELL"))
+      {
+         int dir = (g_aiSig.action == "BUY") ? 1 : -1;
+         ExecuteHardGuardedOrder(dir, g_aiSig.sl, g_aiSig.tp, g_aiSig.risk_pct, g_aiSig.risk_tier, (datetime)g_aiSig.bar_time);
+      }
+   }
+
    RefreshLiveHudAnalysis();
    RenderDarkThaiHud();
 }
@@ -1398,16 +1429,16 @@ void OnTick()
       return;
    }
 
-   // Closed-bar Evaluation Gate (M5 in Turbo Rapid-Fire Mode | M15 in Classic SMC Mode)
-   ENUM_TIMEFRAMES evalTf = InpEnableTurboM5 ? PERIOD_M5 : PERIOD_M15;
+   // Closed-bar Evaluation Gate (M5 in Turbo Rapid-Fire Mode | InpAiEvalTf in AI Vision / SMC Mode)
+   ENUM_TIMEFRAMES evalTf = InpEnableTurboM5 ? PERIOD_M5 : InpAiEvalTf;
    datetime curBarT = iTime(_Symbol, evalTf, 0);
-   datetime lastBarT = InpEnableTurboM5 ? g_lastM5BarTime : g_lastM15BarTime;
+   datetime lastBarT = (evalTf == PERIOD_M5) ? g_lastM5BarTime : g_lastM15BarTime;
    if(curBarT == 0 || curBarT == lastBarT) return;
-   if(InpEnableTurboM5) g_lastM5BarTime = curBarT;
+   if(evalTf == PERIOD_M5) g_lastM5BarTime = curBarT;
    else g_lastM15BarTime = curBarT;
 
    datetime curM15T = iTime(_Symbol, PERIOD_M15, 0);
-   if(curM15T != g_lastM15BarTime || !InpEnableTurboM5)
+   if(curM15T != g_lastM15BarTime || evalTf != PERIOD_M5)
    {
       g_lastM15BarTime = curM15T;
       ComputeClosedBarSmcM15();
@@ -1574,7 +1605,7 @@ void OnTick()
       return;
    }
 
-   // === MODE B: Classic M15 SMC + Python Calibrated ML/TreeSHAP/Gemini Bridge ===
+   // === MODE B: Autonomous AI Vision + Numeric / SMC M15 Bridge ===
    if(g_aiSig.fresh)
    {
       g_hudAiAction = g_aiSig.action;
@@ -1582,7 +1613,8 @@ void OnTick()
       if(g_aiSig.action == "BUY" || g_aiSig.action == "SELL")
       {
          int dir = (g_aiSig.action == "BUY") ? 1 : -1;
-         ExecuteHardGuardedOrder(dir, g_aiSig.sl, g_aiSig.tp, g_aiSig.risk_pct, g_aiSig.risk_tier, curBarT);
+         datetime sigBarT = (g_aiSig.bar_time > 0) ? (datetime)g_aiSig.bar_time : curBarT;
+         ExecuteHardGuardedOrder(dir, g_aiSig.sl, g_aiSig.tp, g_aiSig.risk_pct, g_aiSig.risk_tier, sigBarT);
       }
    }
    else if(InpAllowNativeSmcFallback)

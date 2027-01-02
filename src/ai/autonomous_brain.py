@@ -14,10 +14,12 @@ JSON mode) with strictly verified real numbers (zero invented prices). Otherwise
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import urllib.request
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any
 
 import numpy as np
@@ -112,33 +114,60 @@ class AutonomousSMCBrain:
         rr = round(abs(tp_px - price) / max(sl_dist, 1e-6), 2)
         return round(sl_px, 4), round(tp_px, 4), rr
 
-    def _call_gemini_cached(self, cache_key: tuple[Any, ...], prompt_payload: dict[str, Any]) -> dict[str, Any] | None:
+    def _call_gemini_cached(
+        self,
+        cache_key: tuple[Any, ...],
+        prompt_payload: dict[str, Any],
+        *,
+        chart_png: bytes | None = None,
+        system_inst: str | None = None,
+    ) -> dict[str, Any] | None:
         if cache_key in self._gemini_cache:
             return self._gemini_cache[cache_key]
-        res = self._call_gemini_verdict(prompt_payload)
+        if chart_png is not None or system_inst is not None:
+            res = self._call_gemini_verdict(prompt_payload, chart_png=chart_png, system_inst=system_inst)
+        else:
+            res = self._call_gemini_verdict(prompt_payload)
         if len(self._gemini_cache) > 64:
             self._gemini_cache.clear()
         self._gemini_cache[cache_key] = res
         return res
 
-    def _call_gemini_verdict(self, prompt_payload: dict[str, Any]) -> dict[str, Any] | None:
-        """Optional Gemini structured JSON decision (strictly grounded in provided real numbers)."""
+    def _call_gemini_verdict(
+        self,
+        prompt_payload: dict[str, Any],
+        *,
+        chart_png: bytes | None = None,
+        system_inst: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Optional Gemini structured JSON decision (supports multimodal Vision PNG + Numeric JSON)."""
         if not self.gemini_api_key:
             return None
         url = (
             f"https://generativelanguage.googleapis.com/v1beta/models/"
             f"{self.gemini_model}:generateContent"
         )
-        system_inst = (
+        default_inst = (
             "You are a strict risk-first quantitative trading risk committee. "
             "Use ONLY the real MT5 Spot prices, SMC zones, Calibrated ML probabilities, TreeSHAP drivers, "
             "and news headlines provided in JSON. NEVER invent prices. "
             "If flat, return JSON: {\"action\":\"BUY\"|\"SELL\"|\"SKIP\",\"risk_pct\":0.25|0.5|1.0,\"reason_th\":\"short Thai reason\"}. "
             "If holding a position, return JSON: {\"action\":\"HOLD\"|\"CLOSE\",\"risk_pct\":0.0,\"reason_th\":\"short Thai reason\"}."
         )
+        user_parts: list[dict[str, Any]] = []
+        if chart_png:
+            user_parts.append(
+                {
+                    "inline_data": {
+                        "mime_type": "image/png",
+                        "data": base64.b64encode(chart_png).decode("ascii"),
+                    }
+                }
+            )
+        user_parts.append({"text": json.dumps(prompt_payload, ensure_ascii=False)})
         body = {
-            "system_instruction": {"parts": [{"text": system_inst}]},
-            "contents": [{"role": "user", "parts": [{"text": json.dumps(prompt_payload, ensure_ascii=False)}]}],
+            "system_instruction": {"parts": [{"text": system_inst or default_inst}]},
+            "contents": [{"role": "user", "parts": user_parts}],
             "generationConfig": {
                 "temperature": 0.1,
                 "responseMimeType": "application/json",
@@ -154,7 +183,7 @@ class AutonomousSMCBrain:
                 },
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=6.0) as resp:
+            with urllib.request.urlopen(req, timeout=12.0 if chart_png else 6.0) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             text = data["candidates"][0]["content"]["parts"][0]["text"]
             parsed = json.loads(text)
@@ -480,5 +509,241 @@ class AutonomousSMCBrain:
             news_blackout=False,
             news_reason="",
             engine_used=engine_used,
+            reason_th=reason_th,
+        )
+
+    def decide_autonomous_vision(
+        self,
+        *,
+        symbol: str,
+        price: float,
+        spread_px: float,
+        atr_m15: float,
+        atr_h1: float,
+        bar_time: int,
+        smc_m15: SMCSnapshot,
+        numeric_packet: dict[str, Any],
+        chart_png: bytes | None,
+        ml_pred: CalibratedPrediction,
+        news_state: NewsGuardState,
+        open_position: LivePositionState | None = None,
+        allow_pyramiding: bool = True,
+        block_btc_weekend: bool = True,
+    ) -> AutonomousDecision:
+        """Full Autonomous AI Vision (PNG chart) + Numeric OHLC/SMC/ML decision inside a hard Risk Cage.
+
+        Gemini inspects BOTH the live closed-bar dual-pane candlestick chart PNG and the grounded
+        numeric JSON packet on every closed bar, then independently decides BUY / SELL / SKIP
+        (or HOLD / CLOSE / PYRAMID when holding). Every output is strictly sanitized by hard
+        mathematical guardrails (Demo/News/Spread/Weekend/Hard SL-TP R:R>=1.5/Risk Cap/No Martingale).
+        """
+        shap_str = self._format_shap(ml_pred.top_shap)
+
+        def _hold_or_skip(engine: str, reason: str, news_blk: bool = False, news_rsn: str = "") -> AutonomousDecision:
+            return AutonomousDecision(
+                symbol=symbol,
+                bar_time=bar_time,
+                action="HOLD" if open_position is not None else "SKIP",
+                risk_pct=0.0,
+                risk_tier_label="MANAGE" if open_position is not None else "NONE",
+                entry_ref=round(price, 4) if np.isfinite(price) and price > 0 else 0.0,
+                stop_loss=round(open_position.sl, 4) if open_position is not None else 0.0,
+                take_profit=round(open_position.tp, 4) if open_position is not None else 0.0,
+                rr_ratio=0.0,
+                prob_buy=ml_pred.prob_buy,
+                prob_sell=ml_pred.prob_sell,
+                prob_hold=ml_pred.prob_hold,
+                top_shap_summary=shap_str,
+                news_blackout=news_blk,
+                news_reason=news_rsn,
+                engine_used=engine,
+                reason_th=reason[:140],
+            )
+
+        # 1. Hard Pre-AI Guardrails (AI CANNOT OVERRIDE!)
+        if not np.isfinite(price) or price <= 0.0 or not np.isfinite(atr_m15) or atr_m15 <= 0.0:
+            return _hold_or_skip("FAILSAFE_GUARD", "พักปลอดภัย: ราคาหรือ ATR เป็น 0 / ตลาดยังไม่พร้อม")
+
+        if news_state.blackout_active:
+            if open_position is not None and open_position.r_multiple >= 0.50:
+                return AutonomousDecision(
+                    symbol=symbol,
+                    bar_time=bar_time,
+                    action="CLOSE",
+                    risk_pct=0.0,
+                    risk_tier_label="MANAGE",
+                    entry_ref=round(price, 4),
+                    stop_loss=round(open_position.sl, 4),
+                    take_profit=round(open_position.tp, 4),
+                    rr_ratio=0.0,
+                    prob_buy=ml_pred.prob_buy,
+                    prob_sell=ml_pred.prob_sell,
+                    prob_hold=ml_pred.prob_hold,
+                    top_shap_summary=shap_str,
+                    news_blackout=True,
+                    news_reason=news_state.trigger_headline,
+                    engine_used="HARD_GUARD",
+                    reason_th=f"ล็อกกำไรหนีข่าวด่วน ({open_position.r_multiple:+.2f}R): {news_state.trigger_headline[:48]}",
+                )
+            return _hold_or_skip(
+                "HARD_GUARD",
+                f"ล็อกหยุดเทรดข่าวด่วน 45 นาที: {news_state.trigger_headline[:55]}",
+                news_blk=True,
+                news_rsn=news_state.trigger_headline,
+            )
+
+        sp_atr = spread_px / max(atr_m15, 1e-6)
+        if open_position is None and sp_atr > self.max_spread_atr_ratio:
+            return _hold_or_skip("HARD_GUARD", f"งดยิง: Spread/ATR = {sp_atr:.2f} > {self.max_spread_atr_ratio:.2f}")
+
+        if open_position is None and block_btc_weekend and "BTC" in symbol.upper() and bar_time > 0:
+            dow = datetime.fromtimestamp(bar_time, tz=timezone.utc).weekday()  # 5=Sat, 6=Sun
+            if dow >= 5:
+                return _hold_or_skip("HARD_GUARD", "พัก BTC เสาร์-อาทิตย์ (ผลวิจัยจริงยืนยันสเปรด/ไซด์เวย์ขาดทุน)")
+
+        if not self.gemini_api_key:
+            # Fail-safe fallback to deterministic calibrated ML + SMC when Gemini key missing
+            return self.decide(
+                symbol=symbol,
+                price=price,
+                spread_px=spread_px,
+                atr_m15=atr_m15,
+                smc_m15=smc_m15,
+                h1_bias=int(numeric_packet.get("mtf_bias", {}).get("h1", 0)),
+                d1_bias=int(numeric_packet.get("mtf_bias", {}).get("d1", 0)),
+                ml_pred=ml_pred,
+                news_state=news_state,
+                open_position=open_position,
+                allow_pyramiding=allow_pyramiding,
+                allow_gemini=False,
+            )
+
+        # 2. Gemini Multimodal Vision + Numeric Autonomous Reasoning (1 call per closed bar via cache)
+        mode = "MANAGE_OPEN_POSITION" if open_position is not None else "AUTONOMOUS_CHART_ENTRY"
+        r_bucket = int(round(open_position.r_multiple * 4.0)) if open_position is not None else 0
+        cache_key = (
+            "VISION",
+            symbol,
+            bar_time,
+            mode,
+            open_position.ticket if open_position is not None else 0,
+            r_bucket,
+            bool(news_state.blackout_active),
+        )
+        vision_system_inst = (
+            "You are an Elite Short-Term Quant Trader analyzing a LIVE closed-bar dual-pane candlestick chart PNG "
+            "(Left: M5 with EMA20 cyan & EMA50 amber; Right: M15 with EMA20/50 + SMC OB/FVG/BOS zones) "
+            "AND the exact numeric JSON data from MT5 Spot.\n"
+            "STRICT RULES:\n"
+            "1. Only trade high-probability asymmetric setups (R:R 1.5 to 3.0) aligned with clean price action & structure. "
+            "If the chart is choppy, sideways, overextended, or mixed -> ALWAYS output SKIP!\n"
+            "2. NEVER chase the bottom/top of a big move; prefer pullbacks to EMA20/OB/FVG or clean structural breakouts.\n"
+            "3. NEVER average down on a losing position (no Martingale). Only PYRAMID when existing trade is clearly profitable (>= +0.25R) and trend continues cleanly.\n"
+            "4. NEVER invent raw price levels; instead return sl_atr_mult (1.2 to 2.5) and rr (1.5 to 3.0) — the execution cage computes exact Hard SL/TP.\n"
+            "Return ONLY valid JSON:\n"
+            "- If flat: {\"action\":\"BUY\"|\"SELL\"|\"SKIP\",\"risk_pct\":0.25|0.5|1.0,\"sl_atr_mult\":1.5,\"rr\":2.0,\"setup\":\"short setup tag\",\"reason_th\":\"เหตุผลภาษาไทยกระชับไม่เกิน 90 ตัวอักษร\"}\n"
+            "- If holding: {\"action\":\"HOLD\"|\"CLOSE\"|\"PYRAMID\",\"risk_pct\":0.0|0.25|0.5|1.0,\"sl_atr_mult\":1.5,\"rr\":2.0,\"setup\":\"tag\",\"reason_th\":\"เหตุผลภาษาไทยกระชับไม่เกิน 90 ตัวอักษร\"}"
+        )
+        payload: dict[str, Any] = {
+            "mode": mode,
+            "market": numeric_packet,
+            "calibrated_ml": {
+                "prob_buy": ml_pred.prob_buy,
+                "prob_sell": ml_pred.prob_sell,
+                "prob_hold": ml_pred.prob_hold,
+                "top_shap": ml_pred.top_shap,
+            },
+            "headlines": news_state.recent_headlines[:5],
+        }
+        if open_position is not None:
+            payload["open_position"] = open_position.__dict__
+
+        gem = self._call_gemini_cached(
+            cache_key,
+            payload,
+            chart_png=chart_png,
+            system_inst=vision_system_inst,
+        )
+        if not gem:
+            return _hold_or_skip("FAILSAFE_GUARD", "พักปลอดภัย: Gemini Vision ไม่ตอบสนอง/หมดเวลา")
+
+        raw_act = str(gem.get("action", "SKIP")).upper().strip()
+        setup_tag = str(gem.get("setup", "AI_VIS")).upper().replace(" ", "_")[:16] or "AI_VIS"
+        reason_th = str(gem.get("reason_th") or "AI Vision วิเคราะห์กราฟแล้ว")[:140]
+
+        # 3. Post-AI Mathematical Risk Cage (Sanitizes EVERY AI Output!)
+        if open_position is not None:
+            if raw_act == "CLOSE":
+                return AutonomousDecision(
+                    symbol=symbol,
+                    bar_time=bar_time,
+                    action="CLOSE",
+                    risk_pct=0.0,
+                    risk_tier_label="MANAGE",
+                    entry_ref=round(price, 4),
+                    stop_loss=round(open_position.sl, 4),
+                    take_profit=round(open_position.tp, 4),
+                    rr_ratio=0.0,
+                    prob_buy=ml_pred.prob_buy,
+                    prob_sell=ml_pred.prob_sell,
+                    prob_hold=ml_pred.prob_hold,
+                    top_shap_summary=shap_str,
+                    news_blackout=False,
+                    news_reason="",
+                    engine_used="GEMINI_VISION+NUM",
+                    reason_th=reason_th,
+                )
+            if raw_act == "PYRAMID" and allow_pyramiding and open_position.r_multiple >= 0.25:
+                final_side = open_position.side.upper()
+            else:
+                return _hold_or_skip("GEMINI_VISION+NUM", reason_th)
+        else:
+            if raw_act not in ("BUY", "SELL"):
+                return _hold_or_skip("GEMINI_VISION+NUM", reason_th)
+            final_side = raw_act
+
+        # Enforce structural Hard SL + Hard TP (NEVER narrow M5 SL on BTCUSDm!)
+        try:
+            sl_mult = float(np.clip(float(gem.get("sl_atr_mult", 1.5)), 1.2, 2.5))
+        except Exception:
+            sl_mult = 1.5
+        try:
+            rr_req = float(np.clip(float(gem.get("rr", 2.0)), self.min_rr, 3.0))
+        except Exception:
+            rr_req = max(1.8, self.min_rr)
+
+        sl_dist = sl_mult * atr_m15
+        if "BTC" in symbol.upper():
+            # Proven Exness Real-Tick rule: BTC SL must clear H1 volatility & $14-$18 spread!
+            sl_dist = max(sl_dist, 150.0, 1.2 * max(float(atr_h1), 0.0))
+
+        sl_px = round(price - sl_dist if final_side == "BUY" else price + sl_dist, 4)
+        tp_px = round(price + rr_req * sl_dist if final_side == "BUY" else price - rr_req * sl_dist, 4)
+
+        try:
+            g_risk = float(gem.get("risk_pct", 0.50))
+        except Exception:
+            g_risk = 0.50
+        allowed_tiers = [0.25, 0.50, 1.00]
+        risk_pct = min(self.max_risk_cap_pct, min(allowed_tiers, key=lambda x: abs(x - g_risk)))
+        tier_lbl = f"{setup_tag}_{int(round(risk_pct * 100)):03d}"
+
+        return AutonomousDecision(
+            symbol=symbol,
+            bar_time=bar_time,
+            action=final_side,
+            risk_pct=risk_pct,
+            risk_tier_label=tier_lbl,
+            entry_ref=round(price, 4),
+            stop_loss=sl_px,
+            take_profit=tp_px,
+            rr_ratio=round(rr_req, 2),
+            prob_buy=ml_pred.prob_buy,
+            prob_sell=ml_pred.prob_sell,
+            prob_hold=ml_pred.prob_hold,
+            top_shap_summary=shap_str,
+            news_blackout=False,
+            news_reason="",
+            engine_used="GEMINI_VISION+NUM",
             reason_th=reason_th,
         )
