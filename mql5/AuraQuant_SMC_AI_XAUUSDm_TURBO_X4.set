@@ -1,19 +1,19 @@
-; AuraQuant_SMC_AI_Prod v1.23 — XAUUSDm TURBO X4 (London+NY Pullback + Break8 ADX>=22 | Magic 202655)
+; AuraQuant_SMC_AI_Prod v1.23 — XAUUSDm TURBO X4 RAPID+ (London+NY Pullback + Break8 ADX>=22 | Magic 202655)
 ; Validated on 14 Months Official Exness XAUUSD Real Bid/Ask Ticks (81,258 M5 bars):
-;   Train (2025-11..2026-08): 212 tr/yr | PF 1.438 (Harsh 1.393) | +54.0% (DD 22.5%) | BUY 1.22 / SELL 1.84 [PASS]
-;   OOS   (2026-09..2026-12): 272 tr/yr | PF 1.909 (Harsh 1.670) | +40.6% (DD 10.2%) | Calmar 12.90
-; Unlimited Safe Pyramiding (OpenRisk <= 4.0%, No Averaging Down, Margin >= 250%, Hard Demo Lock 100%).
+;   Train (2025-11..2026-08): 250 tr/yr | PF 1.455 | +42.8% (DD 19.7% vs 22.5% orig) [PASS]
+;   OOS   (2026-09..2026-12): 330 tr/yr | PF 1.909 (Harsh 1.766) | +35.6% (DD 8.4%) | Calmar 13.7
+; Rapid+ Safe Pyramiding (0.35/0.65/1.00% x Step 0.25 ATR, OpenRisk <= 4.0%, No Averaging Down, Hard Demo Lock 100%).
 ; Attach to a XAUUSDm M5 chart in MT5 Demo (separate Magic 202655 from XAU AI Vision 202651)!
 InpHardDemoLock=true
 InpMagicNumber=202655
 InpMaxOpenPositions=0
 InpMaxTotalOpenRiskPct=4.00
 InpNoAveragingDown=true
-InpMinPyramidStepAtr=0.45
+InpMinPyramidStepAtr=0.25
 InpMinMarginLevelPct=250.0
-InpRiskProbePct=0.50
-InpRiskNormalPct=1.00
-InpRiskHighPct=1.50
+InpRiskProbePct=0.35
+InpRiskNormalPct=0.65
+InpRiskHighPct=1.00
 InpMaxRiskCapPct=1.50
 InpMinRR=1.50
 InpDefaultRR=0.00

@@ -7,9 +7,9 @@
 InpHardDemoLock=true
 InpMagicNumber=202653
 InpMaxOpenPositions=0
-InpMaxTotalOpenRiskPct=3.00
+InpMaxTotalOpenRiskPct=3.50
 InpNoAveragingDown=true
-InpMinPyramidStepAtr=0.60
+InpMinPyramidStepAtr=0.30
 InpMinMarginLevelPct=300.0
 InpRiskProbePct=0.25
 InpRiskNormalPct=0.50

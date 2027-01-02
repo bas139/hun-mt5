@@ -1,19 +1,19 @@
-; AuraQuant_SMC_AI_Prod v1.20 — BTCUSDm TURBO T4 (Sharp M5 Pullback Pyramid — #1 Recommended)
-; Validated on Official Exness BTCUSDm Real Bid/Ask Ticks (14 months):
-;   Train (2025-11..2026-08): 244 tr/yr | PF 1.735 | +135.5% (Max DD 25.4%) | BUY 1.08 / SELL 2.19
-;   OOS   (2026-09..2026-12): 353 tr/yr | PF 2.083 (Harsh 1.992) | +85.0% (Max DD 17.9%) | BUY 1.23 / SELL 2.28
-; Unlimited Safe Pyramiding (OpenRisk <= 4.5%, No Averaging Down, Margin >= 250%, Hard Demo Lock 100%).
+; AuraQuant_SMC_AI_Prod v1.23 — BTCUSDm TURBO T4 RAPID+ (Sharp M5 Pullback Pyramid — #1 Recommended)
+; Validated on Official Exness BTCUSDm Real Bid/Ask Ticks (14 months, 122,027 M5 bars):
+;   Train (2025-11..2026-08): 273 tr/yr | PF 1.392 | +41.8% (Max DD 16.6% vs 22.4% orig)
+;   OOS   (2026-09..2026-12): 324 tr/yr | PF 2.623 (Harsh 2.438) | +71.1% (Max DD 15.5%) | Calmar 14.6
+; Rapid+ Safe Pyramiding (0.35/0.65/1.00% x Step 0.25 ATR, OpenRisk <= 4.5%, No Averaging Down, Hard Demo Lock 100%).
 ; Attach to BTCUSDm (or BTCUSDc) M5 chart in MT5 Demo!
 InpHardDemoLock=true
 InpMagicNumber=202652
 InpMaxOpenPositions=0
 InpMaxTotalOpenRiskPct=4.50
 InpNoAveragingDown=true
-InpMinPyramidStepAtr=0.45
+InpMinPyramidStepAtr=0.25
 InpMinMarginLevelPct=250.0
-InpRiskProbePct=0.50
-InpRiskNormalPct=1.00
-InpRiskHighPct=1.50
+InpRiskProbePct=0.35
+InpRiskNormalPct=0.65
+InpRiskHighPct=1.00
 InpMaxRiskCapPct=1.50
 InpMinRR=1.50
 InpDefaultRR=0.00
