@@ -62,7 +62,7 @@ def test_smc_detector_is_strictly_causal_zero_lookahead():
     df_mod.loc[cut + 1 :, ["open", "high", "low", "close"]] *= 1.35
     mod = compute_smc_series(df_mod)
 
-    for key in ("bos_dir", "ob_dir", "ob_retest", "ob_confirm", "fvg_dir", "fvg_in_zone"):
+    for key in ("bos_dir", "choch_dir", "liq_sweep", "pd_pos", "ob_dir", "ob_retest", "ob_confirm", "fvg_dir", "fvg_in_zone"):
         assert np.array_equal(full[key][: cut + 1], mod[key][: cut + 1]), f"Lookahead leak in {key}"
 
 
@@ -201,6 +201,8 @@ def test_mql5_smc_ai_prod_all_5_pillars_static_audit():
     assert "AQ_SMCAI_%I64d_PEAKEQ" in src and "g_accountDdHalted" in src
     assert "InpEnableProfitSteps" in src and "InpStep1TriggerR" in src and "InpStep3LockR" in src
     assert "InpTurboSoftH4" in src
+    # v1.27 Institutional SMC v2 parity (Displacement + Liquidity Sweep + Premium/Discount)
+    assert "InpMinDispAtr" in src and "g_liqSweep" in src and "g_pdPos" in src and "CHoCH" in src
     t4_preset = (ROOT / "mql5" / "AuraQuant_SMC_AI_BTCUSDm_TURBO_T4.set").read_text(encoding="utf-8")
     assert re.search(r"InpTurboSoftH4=true", t4_preset)
     assert re.search(r"InpEnableProfitSteps=true", vision_preset)

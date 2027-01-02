@@ -164,9 +164,16 @@ def build_numeric_market_packet(
 
     if smc_m15 is not None:
         st = smc_m15.state
+        pd_zone = "DISCOUNT" if st.pd_pos <= 0.45 else ("PREMIUM" if st.pd_pos >= 0.55 else "EQUILIBRIUM")
         packet["smc_m15"] = {
             "bos_dir": int(st.bos_dir),
             "bos_level": round(float(st.bos_level), digits),
+            "choch_dir": int(st.choch_dir),
+            "liq_sweep": int(st.liq_sweep),
+            "pd_pos": round(float(st.pd_pos), 3),
+            "pd_zone": pd_zone,
+            "swing_high": round(float(st.swing_high), digits),
+            "swing_low": round(float(st.swing_low), digits),
             "ob_dir": int(st.ob_dir),
             "ob_low": round(float(st.ob_low), digits),
             "ob_high": round(float(st.ob_high), digits),
@@ -288,7 +295,22 @@ def _draw_pane(
             col_b = (34, 197, 94) if st.bos_dir > 0 else (248, 113, 113)
             for sx in range(px0, px1, 10):
                 draw.line([(sx, by), (min(sx + 5, px1), by)], fill=col_b, width=1)
-            draw.text((px0 + 4, max(py0, by - 13)), "BOS UP" if st.bos_dir > 0 else "BOS DN", fill=col_b, font=font_sm)
+            b_lbl = ("CHoCH UP" if st.choch_dir > 0 else ("CHoCH DN" if st.choch_dir < 0 else ("BOS UP" if st.bos_dir > 0 else "BOS DN")))
+            draw.text((px0 + 4, max(py0, by - 13)), b_lbl, fill=col_b, font=font_sm)
+
+        # Institutional 50% Equilibrium (Premium / Discount) Line + Liquidity Sweep badge
+        if st.swing_high > st.swing_low > 0:
+            eq_px = 0.5 * (st.swing_high + st.swing_low)
+            if p_min <= eq_px <= p_max:
+                ey = y_of(eq_px)
+                for sx in range(px0, px1, 14):
+                    draw.line([(sx, ey), (min(sx + 4, px1), ey)], fill=(148, 163, 184), width=1)
+                pd_tag = f"EQ 50% ({'DISC' if st.pd_pos<=0.45 else ('PREM' if st.pd_pos>=0.55 else 'MID')} {st.pd_pos*100:.0f}%)"
+                draw.text((px0 + 4, max(py0, ey - 13)), pd_tag, fill=(148, 163, 184), font=font_sm)
+        if st.liq_sweep != 0:
+            sw_txt = "BULL LIQ SWEEP!" if st.liq_sweep > 0 else "BEAR LIQ SWEEP!"
+            sw_col = (74, 222, 128) if st.liq_sweep > 0 else (251, 146, 60)
+            draw.text((px1 - 110, py0 + 4), sw_txt, fill=sw_col, font=font_sm)
 
     # Candlesticks
     step_x = (px1 - px0) / max(n_show, 1)

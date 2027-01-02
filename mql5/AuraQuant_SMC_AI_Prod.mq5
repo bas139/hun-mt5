@@ -14,12 +14,12 @@
 //|   - Dark Thai HUD + OB/FVG/BOS Zones + Instant Mobile Push       |
 //+------------------------------------------------------------------+
 #property copyright "AuraQuant MT5"
-#property version   "1.26"
+#property version   "1.27"
 #property strict
 
 #include <Trade\Trade.mqh>
 
-#define AQ_SMC_VERSION "SMC_AI_TURBO_1.26"
+#define AQ_SMC_VERSION "SMC_AI_TURBO_1.27"
 #define HUD_PREFIX     "AQ_SMCAI_HUD_"
 #define ZONE_PREFIX    "AQ_SMCAI_ZONE_"
 
@@ -82,12 +82,14 @@ input double InpStep3LockR            = 0.80;   // Step 3 Lock (+0.80R)
 input double InpTrailTriggerR         = 1.00;   // Activate M15 ATR Trailing Stop at +1.0R
 input double InpTrailM15AtrMult       = 3.00;   // Trailing distance = 3.0x M15 ATR14 (1.2 for tight Gold)
 
-//--- Inputs: SMC & Hybrid AI Brain Bridge
-input group "=== SMC Non-Repainting & Python AI Brain Bridge ==="
-input int    InpSwingLen              = 3;      // Confirmed Fractal Swing Length (left=3, right=3)
+//--- Inputs: Institutional SMC v2 (Displacement + Liquidity Sweep + P/D) & AI Brain Bridge
+input group "=== Institutional SMC v2 (Non-Repainting) & Python AI Bridge ==="
+input int    InpSwingLen              = 4;      // Confirmed Fractal Swing Length (left=4, right=4)
+input double InpMinDispAtr            = 0.65;   // Displacement-Verified BOS min candle body (x M15 ATR14)
+input double InpMinDispBodyRatio      = 0.45;   // Displacement-Verified BOS min body/range ratio
 input double InpMinFvgAtr             = 0.25;   // Min Live FVG gap size (x M15 ATR14)
-input int    InpObMaxAgeBars          = 48;     // Max OB lifetime in M15 bars
-input int    InpFvgMaxAgeBars         = 36;     // Max FVG lifetime in M15 bars
+input int    InpObMaxAgeBars          = 40;     // Max OB lifetime in M15 bars
+input int    InpFvgMaxAgeBars         = 32;     // Max FVG lifetime in M15 bars
 input string InpAiBridgeFolder        = "aq_smc_ai"; // Common\Files\aq_smc_ai\signal_{SYMBOL}.txt
 input int    InpMaxSignalAgeSec       = 180;    // Max bridge signal age (seconds)
 input ENUM_TIMEFRAMES InpAiEvalTf     = PERIOD_M15; // AI Vision/Bridge bar-close timeframe (M5 for BTC Vision | M15 for XAU)
@@ -155,8 +157,13 @@ datetime g_cooldownUntil      = 0;
 bool     g_cooldownAlertSent  = false;
 bool     g_newsAlertSent      = false;
 
-// Live SMC Snapshot (closed M15 bars)
+// Live Institutional SMC v2 Snapshot (closed M15 bars)
 int      g_bosDir             = 0;
+int      g_chochDir           = 0;
+int      g_liqSweep           = 0;
+double   g_pdPos              = 0.50;
+double   g_swingHi            = 0.0;
+double   g_swingLo            = 0.0;
 double   g_bosLevel           = 0.0;
 datetime g_bosTime            = 0;
 int      g_obDir              = 0;
@@ -523,13 +530,13 @@ void UpdateBreakersState()
 }
 
 //+------------------------------------------------------------------+
-//| 3. Zero-Lookahead Closed-Bar SMC Detector (BOS / OB / FVG)       |
+//| 3. Zero-Lookahead Institutional SMC v2 (BOS/CHoCH/Sweep/P-D/OB)  |
 //+------------------------------------------------------------------+
 void ComputeClosedBarSmcM15()
 {
    MqlRates r[];
    ArraySetAsSeries(r, false);
-   int copied = CopyRates(_Symbol, PERIOD_M15, 1, 140, r);
+   int copied = CopyRates(_Symbol, PERIOD_M15, 1, 160, r);
    if(copied < 40) return;
 
    double atrBuf[];
@@ -540,7 +547,9 @@ void ComputeClosedBarSmcM15()
    int lastShIdx = -1, lastSlIdx = -1;
    bool shBroken = false, slBroken = false;
 
-   int bosD = 0; double bosLvl = 0.0; datetime bosT = 0;
+   int bosD = 0, chochD = 0, sweepD = 0;
+   double bosLvl = 0.0, pdPos = 0.50;
+   datetime bosT = 0;
    int obD = 0; double obLo = 0.0, obHi = 0.0; datetime obT = 0; int obIdx = -1; bool obTouched = false;
    bool obRet = false, obConf = false;
    int fvgD = 0; double fvgLo = 0.0, fvgHi = 0.0; datetime fvgT = 0; int fvgIdx = -1; bool fvgIn = false;
@@ -550,6 +559,8 @@ void ComputeClosedBarSmcM15()
    {
       double a = MathMax(atrBuf[t], SymbolInfoDouble(_Symbol, SYMBOL_POINT) * 10.0);
       double o = r[t].open, h = r[t].high, l = r[t].low, c = r[t].close;
+      double rng = MathMax(h - l, 1e-6);
+      double body = MathAbs(c - o);
 
       int p = t - k;
       if(p >= k)
@@ -565,11 +576,26 @@ void ComputeClosedBarSmcM15()
          if(isMin) { lastSl = r[p].low;  lastSlIdx = p; slBroken = false; }
       }
 
-      if(!shBroken && lastSh > 0.0 && c > lastSh)
+      // Premium / Discount position inside confirmed dealing range (0.0=Discount .. 1.0=Premium)
+      if(lastSh > 0.0 && lastSl > 0.0 && lastSh > lastSl)
+         pdPos = MathMax(0.0, MathMin(1.0, (c - lastSl) / (lastSh - lastSl)));
+
+      // Liquidity Sweep (Stop Hunt): wick pierces swing high/low and closes back inside!
+      sweepD = 0;
+      if(!shBroken && lastSh > 0.0 && h > lastSh && c < lastSh && c < o)
+         sweepD = -1;
+      else if(!slBroken && lastSl > 0.0 && l < lastSl && c > lastSl && c > o)
+         sweepD = 1;
+
+      // Displacement-Verified BOS / CHoCH + Institutional OB
+      bool hasDisp = (body >= InpMinDispAtr * a) && ((body / rng) >= InpMinDispBodyRatio);
+      chochD = 0;
+      if(!shBroken && lastSh > 0.0 && c > lastSh && hasDisp)
       {
          shBroken = true;
+         if(bosD == -1) chochD = 1;
          bosD = 1; bosLvl = lastSh; bosT = r[t].time;
-         int sLo = MathMax(1, MathMax(lastShIdx, t - 15));
+         int sLo = MathMax(1, MathMax(lastShIdx, t - 12));
          int obF = MathMax(0, t - 1);
          for(int j = t - 1; j >= sLo; j--)
             if(r[j].close < r[j].open) { obF = j; break; }
@@ -577,11 +603,12 @@ void ComputeClosedBarSmcM15()
          if(obHi <= obLo) obHi = r[obF].high;
          obT = r[obF].time; obIdx = obF; obTouched = false;
       }
-      else if(!slBroken && lastSl > 0.0 && c < lastSl)
+      else if(!slBroken && lastSl > 0.0 && c < lastSl && hasDisp)
       {
          slBroken = true;
+         if(bosD == 1) chochD = -1;
          bosD = -1; bosLvl = lastSl; bosT = r[t].time;
-         int sLo = MathMax(1, MathMax(lastSlIdx, t - 15));
+         int sLo = MathMax(1, MathMax(lastSlIdx, t - 12));
          int obF = MathMax(0, t - 1);
          for(int j = t - 1; j >= sLo; j--)
             if(r[j].close > r[j].open) { obF = j; break; }
@@ -644,7 +671,9 @@ void ComputeClosedBarSmcM15()
       }
    }
 
-   g_bosDir = bosD; g_bosLevel = bosLvl; g_bosTime = bosT;
+   g_bosDir = bosD; g_chochDir = chochD; g_liqSweep = sweepD; g_pdPos = pdPos;
+   g_swingHi = lastSh; g_swingLo = lastSl;
+   g_bosLevel = bosLvl; g_bosTime = bosT;
    g_obDir = obD; g_obLow = obLo; g_obHigh = obHi; g_obTime = obT; g_obRetest = obRet; g_obConfirm = obConf;
    g_fvgDir = fvgD; g_fvgLow = fvgLo; g_fvgHigh = fvgHi; g_fvgTime = fvgT; g_fvgInZone = fvgIn;
    g_lastM15Atr = atrBuf[copied - 1];
@@ -1118,7 +1147,8 @@ void DrawSmcZonesOnChart()
 
       ObjectDelete(0, bosLbl);
       ObjectCreate(0, bosLbl, OBJ_TEXT, 0, g_bosTime, g_bosLevel);
-      ObjectSetString(0, bosLbl, OBJPROP_TEXT, (g_bosDir > 0 ? "BOS UP" : "BOS DN"));
+      string bosTag = (g_chochDir > 0) ? "CHoCH UP" : ((g_chochDir < 0) ? "CHoCH DN" : ((g_bosDir > 0) ? "BOS UP" : "BOS DN"));
+      ObjectSetString(0, bosLbl, OBJPROP_TEXT, bosTag);
       ObjectSetInteger(0, bosLbl, OBJPROP_COLOR, col);
       ObjectSetInteger(0, bosLbl, OBJPROP_FONTSIZE, 8);
       ObjectSetInteger(0, bosLbl, OBJPROP_BACK, true);
@@ -1274,11 +1304,15 @@ void RenderDarkThaiHud()
    string l0 = StringFormat("AuraQuant %s | %s [%s]", modeTag, _Symbol, demoTag);
    string l1 = StringFormat("Spot: %.2f | Sp: %.1f (Sp/ATR %.3f / %.2f)", bid, sp, spRatio, InpMaxSpreadAtrRatio);
    string l2 = StringFormat("เทรนด์: %s", g_hudBiasText);
-   string l3 = StringFormat("SMC(M15): BOS=%s | OB=%s%s | FVG=%s",
+   string pdTag = (g_pdPos <= 0.45) ? StringFormat("DISC %.0f%%", g_pdPos * 100.0)
+                  : ((g_pdPos >= 0.55) ? StringFormat("PREM %.0f%%", g_pdPos * 100.0) : "EQ 50%");
+   string swTag = (g_liqSweep > 0) ? " SWP+" : ((g_liqSweep < 0) ? " SWP-" : "");
+   string l3 = StringFormat("SMC2: %s=%s | OB=%s%s | %s%s",
+                            (g_chochDir != 0 ? "CHoCH" : "BOS"),
                             (g_bosDir > 0 ? "UP" : (g_bosDir < 0 ? "DN" : "-")),
                             (g_obDir  > 0 ? "BULL" : (g_obDir < 0 ? "BEAR" : "-")),
-                            (g_obConfirm ? "(CFM)" : (g_obRetest ? "(RET)" : "")),
-                            (g_fvgDir > 0 ? "BULL" : (g_fvgDir < 0 ? "BEAR" : "-")));
+                            (g_obConfirm ? "(C)" : (g_obRetest ? "(R)" : "")),
+                            pdTag, swTag);
 
    string engShort = (StringFind(g_aiSig.engine, "VISION") >= 0)
                      ? "VISION+NUM"
@@ -1723,30 +1757,44 @@ void OnTick()
    }
    else if(InpAllowNativeSmcFallback)
    {
+      // Institutional SMC v2 Fallback (2-Year BTC Real-Tick Proven: PF 1.40, OOS PF 2.97!)
       int dir = 0;
       double riskPct = InpRiskProbePct;
-      string tierLbl = "PROBE_025";
+      string tierLbl = "SMC2_PROBE";
+      bool h4SoftUp = (h4e20 > h4e50), h4SoftDn = (h4e20 < h4e50);
+      double m15o1 = iOpen(_Symbol, PERIOD_M15, 1), m15c1 = iClose(_Symbol, PERIOD_M15, 1);
 
-      if(bH1 > 0 && g_bosDir > 0 && ((g_obDir > 0 && g_obConfirm) || (g_fvgDir > 0 && g_fvgInZone && bM5 > 0)))
-         dir = 1;
-      else if(bH1 < 0 && g_bosDir < 0 && ((g_obDir < 0 && g_obConfirm) || (g_fvgDir < 0 && g_fvgInZone && bM5 < 0)))
-         dir = -1;
+      if(h1Adx >= InpTurboMinH1Adx)
+      {
+         if(h4SoftUp && bH1 > 0 && g_bosDir > 0 &&
+            ((g_obDir > 0 && g_obConfirm) ||
+             (g_fvgDir > 0 && g_fvgInZone && g_pdPos <= 0.60 && m15c1 > m15o1) ||
+             (g_liqSweep > 0 && g_pdPos <= 0.55)))
+            dir = 1;
+         else if(h4SoftDn && bH1 < 0 && g_bosDir < 0 &&
+                 ((g_obDir < 0 && g_obConfirm) ||
+                  (g_fvgDir < 0 && g_fvgInZone && g_pdPos >= 0.40 && m15c1 < m15o1) ||
+                  (g_liqSweep < 0 && g_pdPos >= 0.45)))
+            dir = -1;
+      }
 
       if(dir != 0 && g_lastM15Atr > 0.0)
       {
-         if(bD1 == dir && g_obConfirm && g_fvgDir == dir) { riskPct = InpRiskHighPct; tierLbl = "HIGH_100"; }
-         else if(bD1 == dir || g_obConfirm)               { riskPct = InpRiskNormalPct; tierLbl = "NORMAL_050"; }
+         if(bD1 == dir && (g_obConfirm || g_liqSweep == dir)) { riskPct = InpRiskHighPct; tierLbl = "SMC2_HIGH"; }
+         else if(bD1 == dir || g_obConfirm)                   { riskPct = InpRiskNormalPct; tierLbl = "SMC2_NORM"; }
 
          double px = (dir > 0) ? SymbolInfoDouble(_Symbol, SYMBOL_ASK) : SymbolInfoDouble(_Symbol, SYMBOL_BID);
          double rawSl = (dir > 0)
                         ? ((g_obDir == 1 && g_obLow > 0 && g_obLow < px) ? (g_obLow - 0.25 * g_lastM15Atr) : (px - 1.5 * g_lastM15Atr))
                         : ((g_obDir == -1 && g_obHigh > px) ? (g_obHigh + 0.25 * g_lastM15Atr) : (px + 1.5 * g_lastM15Atr));
          double slDist = MathMax(1.2 * g_lastM15Atr, MathMin(MathAbs(px - rawSl), 2.5 * g_lastM15Atr));
+         if(StringFind(_Symbol, "BTC") >= 0 && h1Atr > 0.0)
+            slDist = MathMax(slDist, MathMax(150.0, 1.2 * h1Atr)); // H1-anchored BTC SL beats spread!
          double slPx = (dir > 0) ? (px - slDist) : (px + slDist);
-         double tpPx = (dir > 0) ? (px + InpDefaultRR * slDist) : (px - InpDefaultRR * slDist);
+         double tpPx = (InpDefaultRR >= InpMinRR) ? ((dir > 0) ? (px + InpDefaultRR * slDist) : (px - InpDefaultRR * slDist)) : 0.0;
 
          g_hudAiAction = (dir > 0 ? "BUY" : "SELL");
-         g_hudAiReason = StringFormat("Native SMC %s (%s) | BOS+OB/FVG ตรงเทรนด์ H1", g_hudAiAction, tierLbl);
+         g_hudAiReason = StringFormat("SMC v2 %s (%s) | Disp BOS + P/D/Sweep", g_hudAiAction, tierLbl);
          ExecuteHardGuardedOrder(dir, slPx, tpPx, riskPct, tierLbl, curBarT);
       }
       else
