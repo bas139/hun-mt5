@@ -200,6 +200,9 @@ def test_mql5_smc_ai_prod_all_5_pillars_static_audit():
     assert "InpMaxAccountDdPct" in src and "InpHardCloseOnBreaker" in src
     assert "AQ_SMCAI_%I64d_PEAKEQ" in src and "g_accountDdHalted" in src
     assert "InpEnableProfitSteps" in src and "InpStep1TriggerR" in src and "InpStep3LockR" in src
+    assert "InpTurboSoftH4" in src
+    t4_preset = (ROOT / "mql5" / "AuraQuant_SMC_AI_BTCUSDm_TURBO_T4.set").read_text(encoding="utf-8")
+    assert re.search(r"InpTurboSoftH4=true", t4_preset)
     assert re.search(r"InpEnableProfitSteps=true", vision_preset)
     assert re.search(r"InpEnableProfitSteps=true", xau)
     assert "InpEnableProfitSteps=true" not in xau_turbo_preset

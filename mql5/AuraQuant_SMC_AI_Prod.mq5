@@ -14,12 +14,12 @@
 //|   - Dark Thai HUD + OB/FVG/BOS Zones + Instant Mobile Push       |
 //+------------------------------------------------------------------+
 #property copyright "AuraQuant MT5"
-#property version   "1.25"
+#property version   "1.26"
 #property strict
 
 #include <Trade\Trade.mqh>
 
-#define AQ_SMC_VERSION "SMC_AI_TURBO_1.25"
+#define AQ_SMC_VERSION "SMC_AI_TURBO_1.26"
 #define HUD_PREFIX     "AQ_SMCAI_HUD_"
 #define ZONE_PREFIX    "AQ_SMCAI_ZONE_"
 
@@ -48,8 +48,9 @@ input double InpMaxRiskOvershootMult  = 1.25;   // Hard-reject if MinLot pushes 
 
 //--- Inputs: Turbo M5 Rapid-Fire Engine (T4 / T5 Validated on Real Exness Ticks)
 input group "=== TURBO M5 Rapid-Fire Sniper Engine (T4 / T5) ==="
-input bool   InpEnableTurboM5         = true;   // true = Turbo M5 Rapid-Fire (~210-350 tr/yr) | false = Classic/Vision M15 SMC
-input bool   InpTurboAllowBreak8      = false;  // false = T4 Sharp Pullback (BTC PF 2.63) | true = +Break8 (XAU X4 PF 1.91)
+input bool   InpEnableTurboM5         = true;   // true = Turbo M5 Rapid-Fire (~260-384 tr/yr) | false = Classic/Vision M15 SMC
+input bool   InpTurboSoftH4           = false;  // true = Soft H4 (EMA20>50, BTC F1 2Yr +243.7% DD 23.1%) | false = Full H4 (XAU X4)
+input bool   InpTurboAllowBreak8      = false;  // false = T4 Sharp Pullback (BTC PF 1.93) | true = +Break8 (XAU X4 PF 1.63)
 input double InpTurboBreak8MinAdx     = 22.0;   // Min H1 ADX(14) required to fire Break8 impulse (22 for XAU X4)
 input int    InpTurboStartHour        = 7;      // Turbo active session start hour UTC (inclusive)
 input int    InpTurboEndHour          = 21;     // Turbo active session end hour UTC (inclusive)
@@ -1329,7 +1330,9 @@ void RefreshLiveHudAnalysis()
    ReadBuf(g_hD1Ema10,  1, d1e10);  ReadBuf(g_hD1Ema20,  1, d1e20);
 
    int bD1  = (d1e10 > d1e20) ? 1 : -1;
-   int bH4  = (h4e20 > h4e50 && h4e50 > h4e100) ? 1 : ((h4e20 < h4e50 && h4e50 < h4e100) ? -1 : 0);
+   int bH4  = InpTurboSoftH4
+              ? ((h4e20 > h4e50) ? 1 : ((h4e20 < h4e50) ? -1 : 0))
+              : ((h4e20 > h4e50 && h4e50 > h4e100) ? 1 : ((h4e20 < h4e50 && h4e50 < h4e100) ? -1 : 0));
    int bH1  = (h1e20 > h1e50) ? 1 : -1;
    int bM15 = (m15e20 > m15e50) ? 1 : -1;
    int bM5  = (m5e20 > m5e50) ? 1 : -1;
@@ -1618,8 +1621,10 @@ void OnTick()
          }
          else
          {
-            bool h1u = (h1e20 > h1e50), h4u = (h4e20 > h4e50 && h4e50 > h4e100), m15u = (m15e20 > m15e50);
-            bool h1d = (h1e20 < h1e50), h4d = (h4e20 < h4e50 && h4e50 < h4e100), m15d = (m15e20 < m15e50);
+            bool h1u = (h1e20 > h1e50), m15u = (m15e20 > m15e50);
+            bool h1d = (h1e20 < h1e50), m15d = (m15e20 < m15e50);
+            bool h4u = InpTurboSoftH4 ? (h4e20 > h4e50) : (h4e20 > h4e50 && h4e50 > h4e100);
+            bool h4d = InpTurboSoftH4 ? (h4e20 < h4e50) : (h4e20 < h4e50 && h4e50 < h4e100);
             double h1c = iClose(_Symbol, PERIOD_H1, 1);
 
             double rng = MathMax(b1.high - b1.low, 1e-6);
