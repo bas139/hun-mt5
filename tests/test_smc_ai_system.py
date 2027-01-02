@@ -196,6 +196,19 @@ def test_mql5_smc_ai_prod_all_5_pillars_static_audit():
     assert re.search(r"InpEnableTurboM5=true", xau_turbo_preset)
     assert re.search(r"InpTurboBreak8MinAdx=22\.0", xau_turbo_preset)
 
+    # v1.24 Prop-Firm Hard Account DD Lock & Floating Close-All Armor
+    assert "InpMaxAccountDdPct" in src and "InpHardCloseOnBreaker" in src
+    assert "AQ_SMCAI_%I64d_PEAKEQ" in src and "g_accountDdHalted" in src
+    for prop_fn, prop_magic in [
+        ("AuraQuant_SMC_AI_BTCUSDm_PROP.set", "202662"),
+        ("AuraQuant_SMC_AI_XAUUSDm_PROP.set", "202665"),
+    ]:
+        p_txt = (ROOT / "mql5" / prop_fn).read_text(encoding="utf-8")
+        assert re.search(r"InpHardDemoLock=true", p_txt)
+        assert re.search(rf"InpMagicNumber={prop_magic}", p_txt)
+        assert re.search(r"InpMaxAccountDdPct=6\.50", p_txt)
+        assert re.search(r"InpHardCloseOnBreaker=true", p_txt)
+
     assert re.search(r"InpHardDemoLock=true", xau) and re.search(r"InpMagicNumber=202651", xau) and re.search(r"InpMaxOpenPositions=0", xau)
     assert re.search(r"InpHardDemoLock=true", btc) and re.search(r"InpMagicNumber=202652", btc) and re.search(r"InpMaxOpenPositions=0", btc)
 

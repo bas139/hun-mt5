@@ -26,6 +26,8 @@ MAGIC_LABELS: dict[int, str] = {
     202653: "BTC_AI_VISION_M5",
     202654: "USTEC_TURBO_M5",
     202655: "XAU_TURBO_M5",
+    202662: "BTC_PROP_T4_M5",
+    202665: "XAU_PROP_X4_M5",
 }
 
 

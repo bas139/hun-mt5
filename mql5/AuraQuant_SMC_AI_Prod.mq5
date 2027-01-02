@@ -14,12 +14,12 @@
 //|   - Dark Thai HUD + OB/FVG/BOS Zones + Instant Mobile Push       |
 //+------------------------------------------------------------------+
 #property copyright "AuraQuant MT5"
-#property version   "1.23"
+#property version   "1.24"
 #property strict
 
 #include <Trade\Trade.mqh>
 
-#define AQ_SMC_VERSION "SMC_AI_TURBO_1.23"
+#define AQ_SMC_VERSION "SMC_AI_TURBO_1.24"
 #define HUD_PREFIX     "AQ_SMCAI_HUD_"
 #define ZONE_PREFIX    "AQ_SMCAI_ZONE_"
 
@@ -39,6 +39,8 @@ input double InpMaxRiskCapPct         = 1.50;   // Hard Risk Cap per single trad
 input double InpMinRR                 = 1.50;   // Mandatory Minimum R:R (when Fixed TP enabled)
 input double InpDefaultRR             = 0.00;   // 0.0 = Uncapped Trend Runner (Trail Only) | >=1.5 = Fixed TP R:R
 input double InpDailyLossLimitPct     = 4.00;   // Daily Loss Breaker (-4.0% -> halt until next UTC day)
+input double InpMaxAccountDdPct       = 0.00;   // Prop-Firm Hard Max Account DD % from Peak Equity (0.0=Off | 6.50=Prop Safe)
+input bool   InpHardCloseOnBreaker    = false;  // Prop-Firm Mode: Force-close floating positions on Daily/Account DD breach
 input int    InpConsecLossLimit       = 3;      // Consecutive Losses Breaker (3 losses -> cooldown)
 input int    InpCooldownMinutes       = 45;     // Cooldown duration after 3 consec losses (minutes)
 input double InpMaxLotSize            = 3.00;   // Max Lot cap per single order
@@ -136,6 +138,9 @@ long     g_dayKey             = -1;
 double   g_dayStartEquity     = 0.0;
 bool     g_dailyHalted        = false;
 bool     g_dailyAlertSent     = false;
+double   g_accountPeakEquity  = 0.0;
+bool     g_accountDdHalted    = false;
+bool     g_accountDdAlertSent = false;
 int      g_consecLosses       = 0;
 datetime g_cooldownUntil      = 0;
 bool     g_cooldownAlertSent  = false;
@@ -421,6 +426,8 @@ void UpdateBreakersState()
    if(dailyDropPct >= InpDailyLossLimitPct)
    {
       g_dailyHalted = true;
+      if(InpHardCloseOnBreaker)
+         CloseAllOurPositions(StringFormat("PROP_DAILY_BREAKER (-%.2f%%)", dailyDropPct));
       if(!g_dailyAlertSent)
       {
          g_dailyAlertSent = true;
@@ -428,6 +435,32 @@ void UpdateBreakersState()
                                    _Symbol, dailyDropPct, InpDailyLossLimitPct);
          Print(msg);
          NotifyMobile(msg);
+      }
+   }
+
+   // Prop-Firm Hard Overall Account Drawdown Lock (persisted Peak Equity across restarts)
+   if(equity > g_accountPeakEquity)
+   {
+      g_accountPeakEquity = equity;
+      if(!g_isTester)
+         GlobalVariableSet(StringFormat("AQ_SMCAI_%I64d_PEAKEQ", InpMagicNumber), g_accountPeakEquity);
+   }
+   if(InpMaxAccountDdPct > 0.0 && g_accountPeakEquity > 0.0)
+   {
+      double accDdPct = (g_accountPeakEquity - equity) / g_accountPeakEquity * 100.0;
+      if(accDdPct >= InpMaxAccountDdPct)
+      {
+         g_accountDdHalted = true;
+         if(InpHardCloseOnBreaker)
+            CloseAllOurPositions(StringFormat("PROP_MAX_DD_LOCK (-%.2f%%)", accDdPct));
+         if(!g_accountDdAlertSent)
+         {
+            g_accountDdAlertSent = true;
+            string pMsg = StringFormat("PROP DD LOCK [%s]: DD รวมถึง -%.2f%% (ลิมิต -%.1f%%) ล็อกพอร์ตป้องกันตกกองทุน!",
+                                       _Symbol, accDdPct, InpMaxAccountDdPct);
+            Print(pMsg);
+            NotifyMobile(pMsg);
+         }
       }
    }
 
@@ -1204,7 +1237,7 @@ void RenderDarkThaiHud()
                : "AI Brain: ออฟไลน์ (ใช้ Native Closed-Bar SMC)";
 
    string l5 = "ข่าว: " + StringSubstr(g_newsReasonNow, 0, 50);
-   string stFlag = g_dailyHalted ? " [HALT]" : (inCd ? " [CD]" : " [OK]");
+   string stFlag = g_accountDdHalted ? " [DD-LOCK]" : (g_dailyHalted ? " [HALT]" : (inCd ? " [CD]" : " [OK]"));
    string l6 = StringFormat("เกราะ: วันนี้ %+.2f%% | Risk %.2f%%/%.1f%% | L:%d/%d%s",
                             dayPct, openRiskPct, InpMaxTotalOpenRiskPct, g_consecLosses, InpConsecLossLimit, stFlag);
 
@@ -1220,7 +1253,7 @@ void RenderDarkThaiHud()
    SetHudRow(3, textX, boxY + topOff + rowGap * 2,        l3, C'167,243,208', 9);
    SetHudRow(4, textX, boxY + topOff + rowGap * 3,        l4, C'196,181,253', 9);
    SetHudRow(5, textX, boxY + topOff + rowGap * 4,        l5, (g_newsBlockedNow ? C'251,146,60' : C'134,239,172'), 9);
-   SetHudRow(6, textX, boxY + topOff + rowGap * 5,        l6, ((g_dailyHalted || inCd) ? C'248,113,113' : C'203,213,225'), 9);
+   SetHudRow(6, textX, boxY + topOff + rowGap * 5,        l6, ((g_accountDdHalted || g_dailyHalted || inCd) ? C'248,113,113' : C'203,213,225'), 9);
    SetHudRow(7, textX, boxY + topOff + rowGap * 6,        l7, C'250,204,21',  9);
    SetHudRow(8, textX, boxY + topOff + rowGap * 7,        l8, posCol,         9);
    ChartRedraw(0);
@@ -1303,6 +1336,8 @@ int OnInit()
       g_lastEntryBarTime = (datetime)GlobalVariableGet(gvBar);
    string gvFold = StringFormat("AQ_SMCAI_%I64d_%s_HUDFOLD", InpMagicNumber, SanitizeId(_Symbol));
    g_hudCollapsed = (!g_isTester && GlobalVariableCheck(gvFold) && GlobalVariableGet(gvFold) > 0.5);
+   string gvPeak = StringFormat("AQ_SMCAI_%I64d_PEAKEQ", InpMagicNumber);
+   g_accountPeakEquity = (!g_isTester && GlobalVariableCheck(gvPeak)) ? GlobalVariableGet(gvPeak) : AccountInfoDouble(ACCOUNT_EQUITY);
 
    g_hM5Ema20  = iMA(_Symbol, PERIOD_M5,  20, 0, MODE_EMA, PRICE_CLOSE);
    g_hM5Ema50  = iMA(_Symbol, PERIOD_M5,  50, 0, MODE_EMA, PRICE_CLOSE);
@@ -1395,7 +1430,7 @@ void OnTimer()
       {
          CloseAllOurPositions("AI_VISION_CLOSE: " + g_aiSig.reason_th);
       }
-      else if(!g_newsBlockedNow && !g_dailyHalted && TimeCurrent() >= g_cooldownUntil &&
+      else if(!g_newsBlockedNow && !g_accountDdHalted && !g_dailyHalted && TimeCurrent() >= g_cooldownUntil &&
               (g_aiSig.action == "BUY" || g_aiSig.action == "SELL"))
       {
          int dir = (g_aiSig.action == "BUY") ? 1 : -1;
@@ -1479,6 +1514,13 @@ void OnTick()
    }
    g_newsAlertSent = false;
 
+   if(g_accountDdHalted)
+   {
+      g_hudAiAction = "DD_LOCK";
+      g_hudAiReason = StringFormat("Prop DD Lock: DD รวมถึง -%.1f%% ล็อกพอร์ตปลอดภัย!", InpMaxAccountDdPct);
+      RenderDarkThaiHud();
+      return;
+   }
    if(g_dailyHalted)
    {
       g_hudAiAction = "HALT";
