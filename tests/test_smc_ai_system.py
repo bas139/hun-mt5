@@ -182,12 +182,19 @@ def test_mql5_smc_ai_prod_all_5_pillars_static_audit():
     assert "(InpAllowAiEarlyClose || g_aiSig.news_blackout)" in src
     assert "double lossPerLot = ComputeLossPerLot(dir, openPx, exposedDist);" in src
     assert "InpAiEvalTf" in src and "VISION+NUM" in src and "g_lastBridgeBarTime" in src
+    assert "InpTurboBreak8MinAdx" in src and "h1Adx >= InpTurboBreak8MinAdx" in src
 
     vision_preset = (ROOT / "mql5" / "AuraQuant_SMC_AI_BTCUSDm_AI_Vision.set").read_text(encoding="utf-8")
     assert re.search(r"InpHardDemoLock=true", vision_preset)
     assert re.search(r"InpMagicNumber=202653", vision_preset)
     assert re.search(r"InpEnableTurboM5=false", vision_preset)
     assert re.search(r"InpAiEvalTf=5", vision_preset)
+
+    xau_turbo_preset = (ROOT / "mql5" / "AuraQuant_SMC_AI_XAUUSDm_TURBO_X4.set").read_text(encoding="utf-8")
+    assert re.search(r"InpHardDemoLock=true", xau_turbo_preset)
+    assert re.search(r"InpMagicNumber=202655", xau_turbo_preset)
+    assert re.search(r"InpEnableTurboM5=true", xau_turbo_preset)
+    assert re.search(r"InpTurboBreak8MinAdx=22\.0", xau_turbo_preset)
 
     assert re.search(r"InpHardDemoLock=true", xau) and re.search(r"InpMagicNumber=202651", xau) and re.search(r"InpMaxOpenPositions=0", xau)
     assert re.search(r"InpHardDemoLock=true", btc) and re.search(r"InpMagicNumber=202652", btc) and re.search(r"InpMaxOpenPositions=0", btc)

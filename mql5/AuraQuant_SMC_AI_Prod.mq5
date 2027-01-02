@@ -14,12 +14,12 @@
 //|   - Dark Thai HUD + OB/FVG/BOS Zones + Instant Mobile Push       |
 //+------------------------------------------------------------------+
 #property copyright "AuraQuant MT5"
-#property version   "1.22"
+#property version   "1.23"
 #property strict
 
 #include <Trade\Trade.mqh>
 
-#define AQ_SMC_VERSION "SMC_AI_TURBO_1.22"
+#define AQ_SMC_VERSION "SMC_AI_TURBO_1.23"
 #define HUD_PREFIX     "AQ_SMCAI_HUD_"
 #define ZONE_PREFIX    "AQ_SMCAI_ZONE_"
 
@@ -46,8 +46,9 @@ input double InpMaxRiskOvershootMult  = 1.25;   // Hard-reject if MinLot pushes 
 
 //--- Inputs: Turbo M5 Rapid-Fire Engine (T4 / T5 Validated on Real Exness Ticks)
 input group "=== TURBO M5 Rapid-Fire Sniper Engine (T4 / T5) ==="
-input bool   InpEnableTurboM5         = true;   // true = Turbo M5 Rapid-Fire (~350-435 tr/yr) | false = Classic M15 SMC
-input bool   InpTurboAllowBreak8      = false;  // false = T4 Sharp Pullback (PF 2.08) | true = T5 Ultra Rapid +Brk8 (435/yr)
+input bool   InpEnableTurboM5         = true;   // true = Turbo M5 Rapid-Fire (~210-350 tr/yr) | false = Classic/Vision M15 SMC
+input bool   InpTurboAllowBreak8      = false;  // false = T4 Sharp Pullback (BTC PF 2.63) | true = +Break8 (XAU X4 PF 1.91)
+input double InpTurboBreak8MinAdx     = 22.0;   // Min H1 ADX(14) required to fire Break8 impulse (22 for XAU X4)
 input int    InpTurboStartHour        = 7;      // Turbo active session start hour UTC (inclusive)
 input int    InpTurboEndHour          = 21;     // Turbo active session end hour UTC (inclusive)
 input bool   InpTurboWeekdaysOnly     = true;   // Skip Sat/Sun low-vol chop
@@ -1550,8 +1551,8 @@ void OnTick()
             {
                dir = -1; trigTag = "T4_PULL";
             }
-            // Trigger 2 (T5 optional): M5 8-Bar Impulse Breakout
-            else if(InpTurboAllowBreak8)
+            // Trigger 2 (optional): M5 8-Bar Impulse Breakout gated by InpTurboBreak8MinAdx
+            else if(InpTurboAllowBreak8 && h1Adx >= InpTurboBreak8MinAdx)
             {
                double hh8 = m5r[2].high, ll8 = m5r[2].low;
                double hh8p = m5r[3].high, ll8p = m5r[3].low;

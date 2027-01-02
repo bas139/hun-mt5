@@ -83,7 +83,7 @@ def resample_exness_ticks_to_m5(
                         dt_utc = dt_utc.loc[valid]
                     if chunk.empty:
                         continue
-                    sec = (dt_utc.astype("int64") // 1_000_000_000).to_numpy(dtype=np.int64)
+                    sec = dt_utc.astype("datetime64[s, UTC]").astype("int64").to_numpy(dtype=np.int64)
                     bucket = (sec // 300) * 300
                     bid = chunk["bid"].to_numpy(dtype=np.float64)
                     sp = np.maximum(0.0, chunk["ask"].to_numpy(dtype=np.float64) - bid)

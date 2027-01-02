@@ -1,0 +1,56 @@
+; AuraQuant_SMC_AI_Prod v1.23 — XAUUSDm TURBO X4 (London+NY Pullback + Break8 ADX>=22 | Magic 202655)
+; Validated on 14 Months Official Exness XAUUSD Real Bid/Ask Ticks (81,258 M5 bars):
+;   Train (2025-11..2026-08): 212 tr/yr | PF 1.438 (Harsh 1.393) | +54.0% (DD 22.5%) | BUY 1.22 / SELL 1.84 [PASS]
+;   OOS   (2026-09..2026-12): 272 tr/yr | PF 1.909 (Harsh 1.670) | +40.6% (DD 10.2%) | Calmar 12.90
+; Unlimited Safe Pyramiding (OpenRisk <= 4.0%, No Averaging Down, Margin >= 250%, Hard Demo Lock 100%).
+; Attach to a XAUUSDm M5 chart in MT5 Demo (separate Magic 202655 from XAU AI Vision 202651)!
+InpHardDemoLock=true
+InpMagicNumber=202655
+InpMaxOpenPositions=0
+InpMaxTotalOpenRiskPct=4.00
+InpNoAveragingDown=true
+InpMinPyramidStepAtr=0.45
+InpMinMarginLevelPct=250.0
+InpRiskProbePct=0.50
+InpRiskNormalPct=1.00
+InpRiskHighPct=1.50
+InpMaxRiskCapPct=1.50
+InpMinRR=1.50
+InpDefaultRR=0.00
+InpDailyLossLimitPct=3.50
+InpConsecLossLimit=3
+InpCooldownMinutes=45
+InpMaxLotSize=2.00
+InpMaxRiskOvershootMult=1.25
+InpEnableTurboM5=true
+InpTurboAllowBreak8=true
+InpTurboBreak8MinAdx=22.0
+InpTurboStartHour=7
+InpTurboEndHour=17
+InpTurboWeekdaysOnly=true
+InpTurboMinH1Adx=18.0
+InpTurboSlH1AtrMult=1.20
+InpTurboMinSlUsd=0.0
+InpTurboMaxH1Stretch=1.80
+InpTurboMaxHoldM5Bars=288
+InpEnableUsdCalendar=true
+InpHighNewsWindowMin=30
+InpMedNewsWindowMin=15
+InpMaxSpreadAtrRatio=0.15
+InpBreakevenTriggerR=0.00
+InpBreakevenBufferR=0.05
+InpTrailTriggerR=1.00
+InpTrailM15AtrMult=2.50
+InpSwingLen=3
+InpMinFvgAtr=0.25
+InpObMaxAgeBars=48
+InpFvgMaxAgeBars=36
+InpAiBridgeFolder=aq_smc_ai
+InpMaxSignalAgeSec=180
+InpAiEvalTf=5
+InpAllowNativeSmcFallback=true
+InpAllowAiEarlyClose=false
+InpShowDarkHud=true
+InpDrawSmcZones=true
+InpPushNotifyMobile=true
+InpLogEvents=true
