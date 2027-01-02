@@ -178,6 +178,7 @@ def run_live_bridge(
 
     brain = AutonomousSMCBrain()
     news_guard = BreakingNewsGuard(blackout_minutes=45, cache_ttl_sec=90)
+    last_scorecard_sync = 0.0
     print(
         f"AuraQuant SMC-AI Live Brain started | mode={mode.upper()} | symbols={symbols} | "
         f"gemini={'ON (' + brain.gemini_model + ')' if brain.gemini_api_key else 'OFF (Calibrated ML+SHAP)'} | out={MT5_COMMON_AI_DIR}"
@@ -191,6 +192,16 @@ def run_live_bridge(
                 if not mt5.initialize():
                     time.sleep(max(5, interval_sec))
                     continue
+            # Auto-record closed trades & per-engine Profit/Loss Scorecard every 60s (atomic, fail-safe)
+            if time.time() - last_scorecard_sync >= 60.0:
+                try:
+                    from magic_scorecard import sync_live_mt5_scorecard_from_session
+
+                    sync_live_mt5_scorecard_from_session(mt5, days=30, include_smoke=False)
+                    last_scorecard_sync = time.time()
+                except Exception as exc:
+                    print(f"[{datetime.now().strftime('%H:%M:%S')}] Scorecard auto-sync error (non-fatal): {exc}")
+                    last_scorecard_sync = time.time()
             try:
                 news_state = news_guard.poll_live(allow_network=True)
             except Exception as exc:

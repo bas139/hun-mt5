@@ -1,8 +1,17 @@
-# AuraQuant Weekly Magic Performance Scorecard & Slippage Audit (2027-01-02 14:31)
+# AuraQuant Live Profit/Loss Scorecard แยกตามบอทและคู่เทรด (2027-01-02 23:48)
 
-- **Window:** Last `14` days | **Account:** `434692545` | **Equity:** `100,003.01 THB`
-- **Rule:** Smoke-test deals (`*SMOKE*`) excluded automatically; allocation verdicts unlock after `>= 15` live trades per engine.
+- **ช่วงเวลา:** ย้อนหลัง `30` วัน | **บัญชี:** `434692545` | **Equity:** `100,450.10 THB`
+- **สรุปรวมทั้งหมด:** `6` ไม้ | กำไรรวม `+606.67` | ขาดทุนรวม `-306.36` | **สุทธิ `+300.31 THB`**
+- **กติกา:** ตัดไม้ทดสอบ (`*SMOKE*`) ออกอัตโนมัติ และเกณฑ์ปรับเงิน/ปิดบอทปลดล็อกเมื่อเก็บครบ `>= 15` ไม้ต่อเครื่อง
 
-| Magic | Engine | Symbol | Trades | WR% | **PF** | **Net PnL (THB)** | Avg/Tr | Max DD (THB) | Avg Slip (px) | Best UTC | Worst UTC | **Action** |
-| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- | --- |
-| `202699` | MAGIC_202699 | XAUUSDm | 1 (1W/0L) | 100.0% | **99.99** | **+5.07** | +5.07 | 0.00 | +0.000 | 07:00 (+5.1) | 07:00 (+5.1) | **COLLECT_DATA (1/15)** |
+## สรุปชัดเจน: ตัวไหนทำกำไร vs ตัวไหนขาดทุน
+### ตัวที่ทำกำไร (Winners)
+- **BTC_AI_VISION_M5** (`BTCUSDm` | Magic `202653`): **`+295.24 THB`** | `5` ไม้ (`2W/3L`, WR `40.0%`, PF `1.96`) | COLLECT_DATA (5/15)
+- **MAGIC_202699** (`XAUUSDm` | Magic `202699`): **`+5.07 THB`** | `1` ไม้ (`1W/0L`, WR `100.0%`, PF `99.99`) | COLLECT_DATA (1/15)
+- **ตัวที่ขาดทุน:** ยังไม่มี (`0` ตัว)
+
+## ตารางสถิติละเอียดแยกตาม Magic Number
+| สถานะ | Magic | Engine | Symbol | Trades | WR% | **PF** | กำไรรวม | ขาดทุนรวม | **Net PnL (THB)** | Avg/Tr | Max DD | Avg Slip | Best UTC | Worst UTC | **Action** |
+| --- | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- | --- |
+| ได้กำไร | `202653` | BTC_AI_VISION_M5 | BTCUSDm | 5 (2W/3L) | 40.0% | **1.96** | +601.60 | -306.36 | **+295.24** | +59.05 | 154.89 | +0.000 | 14:00 (+344.1) | 13:00 (-151.5) | **COLLECT_DATA (5/15)** |
+| ได้กำไร | `202699` | MAGIC_202699 | XAUUSDm | 1 (1W/0L) | 100.0% | **99.99** | +5.07 | -0.00 | **+5.07** | +5.07 | 0.00 | +0.000 | 07:00 (+5.1) | 07:00 (+5.1) | **COLLECT_DATA (1/15)** |
