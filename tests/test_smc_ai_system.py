@@ -201,8 +201,9 @@ def test_mql5_smc_ai_prod_all_5_pillars_static_audit():
     assert "AQ_SMCAI_%I64d_PEAKEQ" in src and "g_accountDdHalted" in src
     assert "InpEnableProfitSteps" in src and "InpStep1TriggerR" in src and "InpStep3LockR" in src
     assert "InpTurboSoftH4" in src
-    # v1.27 Institutional SMC v2 parity (Displacement + Liquidity Sweep + Premium/Discount)
+    # v1.27 Institutional SMC v2 parity + v1.28 accurate Win/Loss Push Notification
     assert "InpMinDispAtr" in src and "g_liqSweep" in src and "g_pdPos" in src and "CHoCH" in src
+    assert "GetClosedPositionNetProfit(" in src and "HistorySelectByPosition(" in src and "ปิดกำไร" in src
     t4_preset = (ROOT / "mql5" / "AuraQuant_SMC_AI_BTCUSDm_TURBO_T4.set").read_text(encoding="utf-8")
     assert re.search(r"InpTurboSoftH4=true", t4_preset)
     assert re.search(r"InpEnableProfitSteps=true", vision_preset)

@@ -14,12 +14,12 @@
 //|   - Dark Thai HUD + OB/FVG/BOS Zones + Instant Mobile Push       |
 //+------------------------------------------------------------------+
 #property copyright "AuraQuant MT5"
-#property version   "1.27"
+#property version   "1.28"
 #property strict
 
 #include <Trade\Trade.mqh>
 
-#define AQ_SMC_VERSION "SMC_AI_TURBO_1.27"
+#define AQ_SMC_VERSION "SMC_AI_TURBO_1.28"
 #define HUD_PREFIX     "AQ_SMCAI_HUD_"
 #define ZONE_PREFIX    "AQ_SMCAI_ZONE_"
 
@@ -280,6 +280,35 @@ int EnsureTrack(ulong tk, double initSlDist, double riskPct, const string tierLb
    return sz;
 }
 
+double GetClosedPositionNetProfit(ulong posId, bool &outFound)
+{
+   outFound = false;
+   double net = 0.0;
+   for(int attempt = 0; attempt < 2; attempt++)
+   {
+      if(HistorySelectByPosition(posId))
+      {
+         int total = HistoryDealsTotal();
+         for(int i = 0; i < total; i++)
+         {
+            ulong dl = HistoryDealGetTicket(i);
+            if(dl == 0) continue;
+            long entry = HistoryDealGetInteger(dl, DEAL_ENTRY);
+            if(entry == DEAL_ENTRY_OUT || entry == DEAL_ENTRY_OUT_BY)
+            {
+               net += HistoryDealGetDouble(dl, DEAL_PROFIT)
+                    + HistoryDealGetDouble(dl, DEAL_COMMISSION)
+                    + HistoryDealGetDouble(dl, DEAL_SWAP);
+               outFound = true;
+            }
+         }
+         if(outFound) return net;
+      }
+      if(!g_isTester && attempt == 0) Sleep(150);
+   }
+   return net;
+}
+
 void PruneClosedTracksAndNotify()
 {
    int sz = ArraySize(g_tracks);
@@ -288,9 +317,33 @@ void PruneClosedTracksAndNotify()
       ulong tk = g_tracks[i].ticket;
       if(!PositionSelectByTicket(tk))
       {
+         bool foundDeal = false;
+         double netPnl = GetClosedPositionNetProfit(tk, foundDeal);
          UpdateBreakersState();
-         NotifyMobile(StringFormat("ปิดไม้อัตโนมัติ (SL/TP) [%s #%I64u] | Equity: %.2f | แพ้ติด: %d",
-                                   _Symbol, tk, AccountInfoDouble(ACCOUNT_EQUITY), g_consecLosses));
+         double eq = AccountInfoDouble(ACCOUNT_EQUITY);
+
+         string msg;
+         if(foundDeal && netPnl > 0.0)
+         {
+            msg = StringFormat("ปิดกำไร [%s #%I64u] %+.2f | Equity: %.2f (ชนะ! แพ้ติดรีเซ็ต=0)",
+                               _Symbol, tk, netPnl, eq);
+         }
+         else if(foundDeal && netPnl < 0.0)
+         {
+            msg = StringFormat("ปิดขาดทุน [%s #%I64u] %+.2f | Equity: %.2f | แพ้ติด: %d/%d",
+                               _Symbol, tk, netPnl, eq, g_consecLosses, InpConsecLossLimit);
+         }
+         else if(foundDeal)
+         {
+            msg = StringFormat("ปิดเท่าทุน [%s #%I64u] 0.00 | Equity: %.2f", _Symbol, tk, eq);
+         }
+         else
+         {
+            msg = StringFormat("ปิดไม้แล้ว [%s #%I64u] | Equity: %.2f", _Symbol, tk, eq);
+         }
+         if(InpLogEvents) Print(msg);
+         NotifyMobile(msg);
+
          // Swap-remove cleanly
          int last = ArraySize(g_tracks) - 1;
          if(i < last) g_tracks[i] = g_tracks[last];
@@ -819,10 +872,13 @@ void CloseAllOurPositions(const string reason)
    }
    if(closedCnt > 0)
    {
-      string msg = StringFormat("ปิดทั้งหมด %d ไม้ [%s] %s | Total PnL: %+.2f", closedCnt, _Symbol, reason, totalPnl);
+      if(!g_isTester) Sleep(150);
+      UpdateBreakersState();
+      string tag = (totalPnl > 0.0) ? "ปิดกำไร" : ((totalPnl < 0.0) ? "ปิดขาดทุน" : "ปิดเท่าทุน");
+      string msg = StringFormat("%s %d ไม้ [%s] %+.2f | Equity: %.2f | %s",
+                                tag, closedCnt, _Symbol, totalPnl, AccountInfoDouble(ACCOUNT_EQUITY), reason);
       if(InpLogEvents) Print(msg);
       NotifyMobile(msg);
-      UpdateBreakersState();
    }
 }
 
