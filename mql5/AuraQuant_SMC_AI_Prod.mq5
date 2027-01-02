@@ -1033,6 +1033,7 @@ void DrawSmcZonesOnChart()
       ObjectSetString(0, obLbl, OBJPROP_TEXT, (g_obDir > 0 ? "BULL OB" : "BEAR OB") + (g_obConfirm ? " [CONFIRM]" : (g_obRetest ? " [RETEST]" : "")));
       ObjectSetInteger(0, obLbl, OBJPROP_COLOR, col);
       ObjectSetInteger(0, obLbl, OBJPROP_FONTSIZE, 8);
+      ObjectSetInteger(0, obLbl, OBJPROP_BACK, true);
    }
    else { ObjectDelete(0, obBox); ObjectDelete(0, obLbl); }
 
@@ -1052,6 +1053,7 @@ void DrawSmcZonesOnChart()
       ObjectSetString(0, fvgLbl, OBJPROP_TEXT, (g_fvgDir > 0 ? "LIVE BULL FVG" : "LIVE BEAR FVG"));
       ObjectSetInteger(0, fvgLbl, OBJPROP_COLOR, col);
       ObjectSetInteger(0, fvgLbl, OBJPROP_FONTSIZE, 8);
+      ObjectSetInteger(0, fvgLbl, OBJPROP_BACK, true);
    }
    else { ObjectDelete(0, fvgBox); ObjectDelete(0, fvgLbl); }
 
@@ -1064,12 +1066,14 @@ void DrawSmcZonesOnChart()
       ObjectSetInteger(0, bosLine, OBJPROP_COLOR, col);
       ObjectSetInteger(0, bosLine, OBJPROP_STYLE, STYLE_DASH);
       ObjectSetInteger(0, bosLine, OBJPROP_RAY_RIGHT, false);
+      ObjectSetInteger(0, bosLine, OBJPROP_BACK, true);
 
       ObjectDelete(0, bosLbl);
       ObjectCreate(0, bosLbl, OBJ_TEXT, 0, g_bosTime, g_bosLevel);
       ObjectSetString(0, bosLbl, OBJPROP_TEXT, (g_bosDir > 0 ? "BOS UP" : "BOS DN"));
       ObjectSetInteger(0, bosLbl, OBJPROP_COLOR, col);
       ObjectSetInteger(0, bosLbl, OBJPROP_FONTSIZE, 8);
+      ObjectSetInteger(0, bosLbl, OBJPROP_BACK, true);
    }
    else { ObjectDelete(0, bosLine); ObjectDelete(0, bosLbl); }
 }
@@ -1414,6 +1418,13 @@ void OnTimer()
    UpdateBreakersState();
    g_newsBlockedNow = CheckHardNewsBlackout(g_newsReasonNow);
 
+   // Always keep Mode B HUD action/reason synced live with latest Bridge file (even mid-bar)
+   if(!InpEnableTurboM5 && g_aiSig.fresh)
+   {
+      g_hudAiAction = g_aiSig.action;
+      g_hudAiReason = g_aiSig.reason_th;
+   }
+
    // Real-Time Autonomous AI Vision+Numeric Execution Hook (Mode B: !InpEnableTurboM5)
    // Fires immediately within <=5s once Python Gemini Vision finishes analyzing the newly closed bar,
    // bounded by g_lastBridgeBarTime + GlobalVariable pre-order idempotency + all Hard Guards!
@@ -1421,8 +1432,6 @@ void OnTimer()
       g_aiSig.bar_time != g_lastBridgeBarTime)
    {
       g_lastBridgeBarTime = g_aiSig.bar_time;
-      g_hudAiAction = g_aiSig.action;
-      g_hudAiReason = g_aiSig.reason_th;
 
       ulong tks[];
       int openCnt = GetOurPositions(tks);
