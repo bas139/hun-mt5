@@ -78,6 +78,9 @@ class AutonomousSMCBrain:
         self.max_spread_atr_ratio = float(max_spread_atr_ratio)
         self.min_rr = float(min_rr)
         self.max_risk_cap_pct = float(max_risk_cap_pct)
+        # Cache Gemini verdicts per (symbol, bar_time, mode, r_bucket, news_blackout)
+        # to avoid redundant API calls during 10-second live polling on the same closed bar.
+        self._gemini_cache: dict[tuple[Any, ...], dict[str, Any] | None] = {}
 
     @staticmethod
     def _format_shap(top_shap: list[tuple[str, float]]) -> str:
@@ -108,6 +111,15 @@ class AutonomousSMCBrain:
             tp_px = price - max(1.8, self.min_rr) * sl_dist
         rr = round(abs(tp_px - price) / max(sl_dist, 1e-6), 2)
         return round(sl_px, 4), round(tp_px, 4), rr
+
+    def _call_gemini_cached(self, cache_key: tuple[Any, ...], prompt_payload: dict[str, Any]) -> dict[str, Any] | None:
+        if cache_key in self._gemini_cache:
+            return self._gemini_cache[cache_key]
+        res = self._call_gemini_verdict(prompt_payload)
+        if len(self._gemini_cache) > 64:
+            self._gemini_cache.clear()
+        self._gemini_cache[cache_key] = res
+        return res
 
     def _call_gemini_verdict(self, prompt_payload: dict[str, Any]) -> dict[str, Any] | None:
         """Optional Gemini structured JSON decision (strictly grounded in provided real numbers)."""
@@ -218,7 +230,17 @@ class AutonomousSMCBrain:
             final_action, final_reason = det_action, det_reason
 
             if allow_gemini and self.gemini_api_key:
-                gem = self._call_gemini_verdict(
+                r_bucket = int(round(open_position.r_multiple * 4.0))  # 0.25R buckets
+                cache_key = (
+                    symbol,
+                    smc_m15.bar_time,
+                    "MANAGE",
+                    open_position.ticket,
+                    r_bucket,
+                    bool(news_state.blackout_active),
+                )
+                gem = self._call_gemini_cached(
+                    cache_key,
                     {
                         "mode": "MANAGE_OPEN_POSITION",
                         "symbol": symbol,
@@ -238,7 +260,7 @@ class AutonomousSMCBrain:
                         },
                         "news_blackout": news_state.blackout_active,
                         "headlines": news_state.recent_headlines[:4],
-                    }
+                    },
                 )
                 if gem and str(gem.get("action", "")).upper() in ("HOLD", "CLOSE"):
                     engine_used = "GEMINI+ML_SHAP"
@@ -370,7 +392,15 @@ class AutonomousSMCBrain:
 
         # Optional Gemini Autonomous Review (can confirm, downsize/upsize within 0.25/0.50/1.00, or SKIP)
         if allow_gemini and self.gemini_api_key:
-            gem = self._call_gemini_verdict(
+            cache_key = (
+                symbol,
+                smc_m15.bar_time,
+                "ENTRY",
+                cand_side,
+                open_position.ticket if open_position is not None else 0,
+            )
+            gem = self._call_gemini_cached(
+                cache_key,
                 {
                     "mode": "FLAT_ENTRY_DECISION",
                     "symbol": symbol,
@@ -393,7 +423,7 @@ class AutonomousSMCBrain:
                         "top_shap": ml_pred.top_shap,
                     },
                     "headlines": news_state.recent_headlines[:5],
-                }
+                },
             )
             if gem:
                 g_act = str(gem.get("action", "")).upper()
@@ -401,12 +431,12 @@ class AutonomousSMCBrain:
                     return AutonomousDecision(
                         symbol=symbol,
                         bar_time=smc_m15.bar_time,
-                        action="SKIP",
+                        action="HOLD" if open_position is not None else "SKIP",
                         risk_pct=0.0,
-                        risk_tier_label="NONE",
+                        risk_tier_label="MANAGE" if open_position is not None else "NONE",
                         entry_ref=round(price, 4),
-                        stop_loss=0.0,
-                        take_profit=0.0,
+                        stop_loss=round(open_position.sl, 4) if open_position is not None else 0.0,
+                        take_profit=round(open_position.tp, 4) if open_position is not None else 0.0,
                         rr_ratio=0.0,
                         prob_buy=ml_pred.prob_buy,
                         prob_sell=ml_pred.prob_sell,
@@ -415,7 +445,10 @@ class AutonomousSMCBrain:
                         news_blackout=False,
                         news_reason="",
                         engine_used="GEMINI+ML_SHAP",
-                        reason_th=str(gem.get("reason_th") or "Gemini สั่งข้ามเพื่อความปลอดภัย")[:140],
+                        reason_th=str(
+                            gem.get("reason_th")
+                            or ("ถือต่อ: Gemini งดซ้อนไม้เพิ่ม" if open_position is not None else "Gemini สั่งข้ามเพื่อความปลอดภัย")
+                        )[:140],
                     )
                 if g_act == cand_side:
                     engine_used = "GEMINI+ML_SHAP"

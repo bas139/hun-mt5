@@ -177,6 +177,10 @@ def test_mql5_smc_ai_prod_all_5_pillars_static_audit():
     assert "CHART_FOREGROUND, false" in src      # Candles never obscure HUD
     assert "OnChartEvent(" in src and 'HUD_PREFIX + "TOGGLE"' in src and "g_hudCollapsed" in src
     assert "EventKillTimer()" in src and "IndicatorRelease(" in src and "ClearVisualObjects()" in src
+    # v1.21 hardening: Turbo runner protection + broker-exact ComputeLossPerLot in portfolio open risk
+    assert "InpAllowAiEarlyClose" in src
+    assert "(InpAllowAiEarlyClose || g_aiSig.news_blackout)" in src
+    assert "double lossPerLot = ComputeLossPerLot(dir, openPx, exposedDist);" in src
 
     assert re.search(r"InpHardDemoLock=true", xau) and re.search(r"InpMagicNumber=202651", xau) and re.search(r"InpMaxOpenPositions=0", xau)
     assert re.search(r"InpHardDemoLock=true", btc) and re.search(r"InpMagicNumber=202652", btc) and re.search(r"InpMaxOpenPositions=0", btc)
@@ -206,3 +210,47 @@ def test_failsafe_zero_price_and_atomic_bridge_writer(tmp_path: Path):
     assert out.exists() and not out.with_suffix(".tmp").exists()
     content = out.read_text(encoding="utf-8")
     assert "\t" not in content and "news_reason=Line1 Line2 Tab" in content
+
+
+def test_v121_gemini_cache_pyramiding_hold_and_undated_rss():
+    """Verify v1.21 fixes: Gemini verdict caching, HOLD on pyramid SKIP, and undated RSS non-blackout."""
+    # 1. Undated RSS (pub_ts=0) must NOT trigger false 45-min blackout
+    guard = BreakingNewsGuard(blackout_minutes=45)
+    st = guard.evaluate_headlines([("FOMC emergency rate cut", 0)], now_utc=1_780_000_000)
+    assert st.blackout_active is False
+
+    # 2. Gemini cache deduplicates repeated calls on same (symbol, bar_time, mode, r_bucket)
+    #    and returns HOLD (not SKIP) when holding a position and Gemini rejects pyramiding.
+    df = _make_synthetic_ohlc(250, base=2650.0)
+    snap = extract_latest_smc_snapshot(df, "XAUUSDm", "M15")
+    # Force bullish BOS so BUY candidate passes deterministic check
+    from dataclasses import replace
+    snap = replace(snap, state=replace(snap.state, bos_dir=1))
+
+    brain = AutonomousSMCBrain(gemini_api_key="dummy-test-key")
+    calls: list[str] = []
+
+    def _fake_gemini(payload):
+        calls.append(payload["mode"])
+        if payload["mode"] == "MANAGE_OPEN_POSITION":
+            return {"action": "HOLD", "risk_pct": 0.0, "reason_th": "ถือต่อ"}
+        return {"action": "SKIP", "risk_pct": 0.0, "reason_th": "งดซ้อนไม้"}
+
+    brain._call_gemini_verdict = _fake_gemini  # type: ignore[method-assign]
+    ml_buy = CalibratedPrediction(0.10, 0.25, 0.65, "BUY", 0.65, [("h1_ema_bias", 0.30)])
+    pos = LivePositionState(202, "BUY", 2640.0, 2655.0, 2630.0, 2670.0, 150.0, 1.50, 4)
+
+    dec1 = brain.decide(
+        symbol="XAUUSDm", price=2655.0, spread_px=0.20, atr_m15=5.0,
+        smc_m15=snap, h1_bias=1, d1_bias=1, ml_pred=ml_buy,
+        news_state=NewsGuardState(False, 0, "", []),
+        open_position=pos, allow_pyramiding=True, allow_gemini=True,
+    )
+    dec2 = brain.decide(
+        symbol="XAUUSDm", price=2655.0, spread_px=0.20, atr_m15=5.0,
+        smc_m15=snap, h1_bias=1, d1_bias=1, ml_pred=ml_buy,
+        news_state=NewsGuardState(False, 0, "", []),
+        open_position=pos, allow_pyramiding=True, allow_gemini=True,
+    )
+    assert dec1.action == "HOLD" and dec2.action == "HOLD"
+    assert calls == ["MANAGE_OPEN_POSITION", "FLAT_ENTRY_DECISION"]  # second poll hit cache (0 extra calls)

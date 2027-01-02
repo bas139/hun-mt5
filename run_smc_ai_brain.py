@@ -176,6 +176,12 @@ def run_live_bridge(symbols: list[str], interval_sec: int = 15) -> None:
 
     try:
         while True:
+            if mt5.terminal_info() is None:
+                print(f"[{datetime.now().strftime('%H:%M:%S')}] MT5 IPC disconnected — attempting reconnect...")
+                mt5.shutdown()
+                if not mt5.initialize():
+                    time.sleep(max(5, interval_sec))
+                    continue
             try:
                 news_state = news_guard.poll_live(allow_network=True)
             except Exception as exc:
@@ -210,26 +216,31 @@ def run_live_bridge(symbols: list[str], interval_sec: int = 15) -> None:
                     ml_pred = models[asset].predict_with_shap(X[-1])
                     smc_snap = extract_latest_smc_snapshot(m15, sym, "M15")
 
-                    # Inspect live MT5 position for this symbol (if any) so AI can decide HOLD / CLOSE
+                    # Inspect ALL live MT5 positions for this symbol (conservative worst-R selection
+                    # so anti-averaging-down & emergency escape never miss a losing pyramid leg).
                     open_pos: LivePositionState | None = None
                     positions = mt5.positions_get(symbol=sym) or []
+                    our_states: list[LivePositionState] = []
                     for p in positions:
                         if p.magic in (202651, 202652):
                             sl_d = abs(p.price_open - p.sl) if p.sl > 0 else max(smc_snap.atr14 * 1.5, 1e-4)
                             r_now = ((p.price_current - p.price_open) if p.type == 0 else (p.price_open - p.price_current)) / sl_d
                             held = max(1, int((time.time() - p.time) // 900))
-                            open_pos = LivePositionState(
-                                ticket=int(p.ticket),
-                                side="BUY" if p.type == 0 else "SELL",
-                                open_price=float(p.price_open),
-                                current_price=float(p.price_current),
-                                sl=float(p.sl),
-                                tp=float(p.tp),
-                                floating_pnl=float(p.profit),
-                                r_multiple=round(r_now, 2),
-                                held_bars=held,
+                            our_states.append(
+                                LivePositionState(
+                                    ticket=int(p.ticket),
+                                    side="BUY" if p.type == 0 else "SELL",
+                                    open_price=float(p.price_open),
+                                    current_price=float(p.price_current),
+                                    sl=float(p.sl),
+                                    tp=float(p.tp),
+                                    floating_pnl=float(p.profit),
+                                    r_multiple=round(r_now, 2),
+                                    held_bars=held,
+                                )
                             )
-                            break
+                    if our_states:
+                        open_pos = min(our_states, key=lambda st_p: st_p.r_multiple)
 
                     dec = brain.decide(
                         symbol=sym,

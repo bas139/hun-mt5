@@ -14,12 +14,12 @@
 //|   - Dark Thai HUD + OB/FVG/BOS Zones + Instant Mobile Push       |
 //+------------------------------------------------------------------+
 #property copyright "AuraQuant MT5"
-#property version   "1.20"
+#property version   "1.21"
 #property strict
 
 #include <Trade\Trade.mqh>
 
-#define AQ_SMC_VERSION "SMC_AI_TURBO_1.20"
+#define AQ_SMC_VERSION "SMC_AI_TURBO_1.21"
 #define HUD_PREFIX     "AQ_SMCAI_HUD_"
 #define ZONE_PREFIX    "AQ_SMCAI_ZONE_"
 
@@ -80,6 +80,7 @@ input int    InpFvgMaxAgeBars         = 36;     // Max FVG lifetime in M15 bars
 input string InpAiBridgeFolder        = "aq_smc_ai"; // Common\Files\aq_smc_ai\signal_{SYMBOL}.txt
 input int    InpMaxSignalAgeSec       = 180;    // Max bridge signal age (seconds)
 input bool   InpAllowNativeSmcFallback = true;  // If Python Brain offline, allow pure closed-bar SMC
+input bool   InpAllowAiEarlyClose     = false;  // true = allow AI early CLOSE on M15 BOS (XAU) | false = protect Turbo runners (news still active)
 
 //--- Inputs: HUD, Zones & Mobile Push
 input group "=== Dark Thai HUD, OB/FVG/BOS Zones & Mobile Push ==="
@@ -302,10 +303,8 @@ double ComputePortfolioOpenRiskPct(int newDir, bool &outHasUnprotectedLoser, boo
    outHasOppositeDir      = false;
    outMinEntryDist        = 1e12;
 
-   double equity   = AccountInfoDouble(ACCOUNT_EQUITY);
-   double tickSize = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
-   double tickVal  = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_VALUE);
-   if(equity <= 0.0 || tickSize <= 0.0 || tickVal <= 0.0) return 100.0;
+   double equity = AccountInfoDouble(ACCOUNT_EQUITY);
+   if(equity <= 0.0) return 100.0;
 
    double curPx = (newDir > 0) ? SymbolInfoDouble(_Symbol, SYMBOL_ASK) : SymbolInfoDouble(_Symbol, SYMBOL_BID);
    double totalRiskMoney = 0.0;
@@ -350,7 +349,11 @@ double ComputePortfolioOpenRiskPct(int newDir, bool &outHasUnprotectedLoser, boo
          outHasUnprotectedLoser = true;
 
       if(exposedDist > 0.0)
-         totalRiskMoney += vol * (exposedDist / tickSize) * tickVal;
+      {
+         double lossPerLot = ComputeLossPerLot(dir, openPx, exposedDist);
+         if(lossPerLot <= 0.0) return 100.0; // Fail-safe: block new entries if currency conversion unavailable
+         totalRiskMoney += vol * lossPerLot;
+      }
    }
    return (totalRiskMoney / equity) * 100.0;
 }
@@ -815,7 +818,14 @@ void ManageAllPositionsBeAndTrail()
          datetime opT = (datetime)PositionGetInteger(POSITION_TIME);
          if((long)(TimeCurrent() - opT) >= (long)InpTurboMaxHoldM5Bars * 300)
          {
-            g_trade.PositionClose(tk);
+            double pnlClose = PositionGetDouble(POSITION_PROFIT);
+            if(g_trade.PositionClose(tk))
+            {
+               string tsMsg = StringFormat("ปิดครบเวลา 24ชม. [%s #%I64u] | PnL: %+.2f", _Symbol, tk, pnlClose);
+               if(InpLogEvents) Print(tsMsg);
+               NotifyMobile(tsMsg);
+               UpdateBreakersState();
+            }
             continue;
          }
       }
@@ -1372,10 +1382,14 @@ void OnTick()
    PruneClosedTracksAndNotify();
    ManageAllPositionsBeAndTrail();
 
-   // If Autonomous AI orders CLOSE while holding positions -> close all safely
+   // If Autonomous AI orders CLOSE while holding positions:
+   //   - In Classic SMC M15 (InpAllowAiEarlyClose=true): allow full AI early close
+   //   - In Turbo M5 (InpAllowAiEarlyClose=false): protect runners from M15 BOS noise,
+   //     but STILL allow emergency breaking-news profit-lock (g_aiSig.news_blackout)!
    ulong tks[];
    int openCnt = GetOurPositions(tks);
-   if(openCnt > 0 && g_aiSig.fresh && g_aiSig.action == "CLOSE")
+   if(openCnt > 0 && g_aiSig.fresh && g_aiSig.action == "CLOSE" &&
+      (InpAllowAiEarlyClose || g_aiSig.news_blackout))
    {
       g_hudAiAction = "CLOSE";
       g_hudAiReason = g_aiSig.reason_th;

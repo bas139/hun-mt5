@@ -34,6 +34,7 @@ InpFvgMaxAgeBars=36
 InpAiBridgeFolder=aq_smc_ai
 InpMaxSignalAgeSec=180
 InpAllowNativeSmcFallback=true
+InpAllowAiEarlyClose=true
 InpShowDarkHud=true
 InpDrawSmcZones=true
 InpPushNotifyMobile=true

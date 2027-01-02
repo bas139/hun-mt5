@@ -107,7 +107,7 @@ class BreakingNewsGuard:
                     pub_el = item.find("pubDate")
                     if title_el is None or not title_el.text:
                         continue
-                    pub_ts = now_utc
+                    pub_ts = 0
                     if pub_el is not None and pub_el.text:
                         try:
                             dt = email.utils.parsedate_to_datetime(pub_el.text.strip())
@@ -115,7 +115,7 @@ class BreakingNewsGuard:
                                 dt = dt.replace(tzinfo=timezone.utc)
                             pub_ts = int(dt.timestamp())
                         except Exception:
-                            pub_ts = now_utc
+                            pub_ts = 0
                     collected.append((title_el.text, pub_ts))
             except Exception:
                 continue
