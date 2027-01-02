@@ -342,3 +342,34 @@ def test_v122_chart_vision_renderer_numeric_packet_and_risk_cage(tmp_path: Path)
         open_position=losing_pos, allow_pyramiding=True,
     )
     assert dec_nomart.action == "HOLD" and dec_nomart.risk_pct == 0.0
+
+
+def test_layer3_forexfactory_usd_calendar_backup_blackout():
+    """Verify Layer 3 ForexFactory JSON calendar enforces USD High (+-30m) and Med (+-15m) blackouts."""
+    raw = [
+        {"title": "FOMC Rate Decision", "country": "USD", "impact": "High", "date": "2027-01-06T14:00:00-05:00"},
+        {"title": "ISM Services PMI", "country": "USD", "impact": "Medium", "date": "2027-01-06T10:00:00-05:00"},
+        {"title": "ECB Press Conference", "country": "EUR", "impact": "High", "date": "2027-01-06T14:00:00-05:00"},
+        {"title": "Minor Bond Auction", "country": "USD", "impact": "Low", "date": "2027-01-06T14:00:00-05:00"},
+    ]
+    guard = BreakingNewsGuard(high_cal_window_min=30, med_cal_window_min=15)
+    events = guard.parse_ff_calendar_json(raw)
+    assert len(events) == 2  # Strictly USD High & Medium only
+
+    # 14:00 EST == 19:00 UTC
+    fomc_utc = events[1].event_utc
+    ism_utc = events[0].event_utc
+
+    # 20 min before FOMC High -> MUST blackout
+    active, until_ts, reason, _ = guard.evaluate_calendar_events(events, now_utc=fomc_utc - 20 * 60)
+    assert active is True and "USD HIGH" in reason and until_ts == fomc_utc + 30 * 60
+
+    # 45 min before FOMC High -> NOT blackout yet, but surfaced as upcoming calendar note for Gemini
+    active2, _, _, notes = guard.evaluate_calendar_events(events, now_utc=fomc_utc - 45 * 60)
+    assert active2 is False and any("FOMC Rate Decision" in n for n in notes)
+
+    # 10 min after ISM Medium -> MUST blackout (+-15m); 20 min after -> clear
+    active3, _, reason3, _ = guard.evaluate_calendar_events(events, now_utc=ism_utc + 10 * 60)
+    assert active3 is True and "USD MEDIUM" in reason3
+    active4, _, _, _ = guard.evaluate_calendar_events(events, now_utc=ism_utc + 20 * 60)
+    assert active4 is False
