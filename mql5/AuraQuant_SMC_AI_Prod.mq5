@@ -14,12 +14,12 @@
 //|   - Dark Thai HUD + OB/FVG/BOS Zones + Instant Mobile Push       |
 //+------------------------------------------------------------------+
 #property copyright "AuraQuant MT5"
-#property version   "1.24"
+#property version   "1.25"
 #property strict
 
 #include <Trade\Trade.mqh>
 
-#define AQ_SMC_VERSION "SMC_AI_TURBO_1.24"
+#define AQ_SMC_VERSION "SMC_AI_TURBO_1.25"
 #define HUD_PREFIX     "AQ_SMCAI_HUD_"
 #define ZONE_PREFIX    "AQ_SMCAI_ZONE_"
 
@@ -67,10 +67,17 @@ input int    InpHighNewsWindowMin     = 30;     // USD High-Impact Blackout (+-3
 input int    InpMedNewsWindowMin      = 15;     // USD Medium-Impact Blackout (+-15 min)
 input double InpMaxSpreadAtrRatio     = 0.15;   // Block entry if Spread / M15 ATR14 > 0.15
 
-//--- Inputs: Breakeven & ATR Trailing Stop (Independent per Ticket)
-input group "=== Breakeven & M15 ATR Chandelier Trailing ==="
-input double InpBreakevenTriggerR     = 0.00;   // 0.0 = Off (Turbo lets runners fly! PF 2.08) | 1.0 = Lock BE at +1.0R
+//--- Inputs: Breakeven, 3-Step Profit Lock Ladder & ATR Trailing Stop (Independent per Ticket)
+input group "=== Breakeven, 3-Step Profit Lock & M15 ATR Trailing ==="
+input double InpBreakevenTriggerR     = 0.00;   // 0.0 = Off (Turbo lets runners fly!) | 1.0 = Lock BE at +1.0R
 input double InpBreakevenBufferR      = 0.05;   // Breakeven fee buffer (+0.05R)
+input bool   InpEnableProfitSteps     = false;  // true = 3-Step Profit Lock Ladder (AI Vision) | false = Off (Turbo Runners)
+input double InpStep1TriggerR         = 0.60;   // Step 1 Trigger (+0.60R -> lock BE +0.05R)
+input double InpStep1LockR            = 0.05;   // Step 1 Lock (+0.05R)
+input double InpStep2TriggerR         = 1.00;   // Step 2 Trigger (+1.00R -> lock profit +0.35R)
+input double InpStep2LockR            = 0.35;   // Step 2 Lock (+0.35R)
+input double InpStep3TriggerR         = 1.50;   // Step 3 Trigger (+1.50R -> lock profit +0.80R)
+input double InpStep3LockR            = 0.80;   // Step 3 Lock (+0.80R)
 input double InpTrailTriggerR         = 1.00;   // Activate M15 ATR Trailing Stop at +1.0R
 input double InpTrailM15AtrMult       = 3.00;   // Trailing distance = 3.0x M15 ATR14 (1.2 for tight Gold)
 
@@ -100,6 +107,7 @@ struct PosTrack
    double initSlDist;
    double peakFav;
    bool   beLocked;
+   int    profitStepHit;
    double riskPct;
    string tierLabel;
 };
@@ -254,12 +262,13 @@ int EnsureTrack(ulong tk, double initSlDist, double riskPct, const string tierLb
    if(idx >= 0) return idx;
    int sz = ArraySize(g_tracks);
    ArrayResize(g_tracks, sz + 1);
-   g_tracks[sz].ticket     = tk;
-   g_tracks[sz].initSlDist = initSlDist;
-   g_tracks[sz].peakFav    = 0.0;
-   g_tracks[sz].beLocked   = false;
-   g_tracks[sz].riskPct    = riskPct;
-   g_tracks[sz].tierLabel  = tierLbl;
+   g_tracks[sz].ticket        = tk;
+   g_tracks[sz].initSlDist    = initSlDist;
+   g_tracks[sz].peakFav       = 0.0;
+   g_tracks[sz].beLocked      = false;
+   g_tracks[sz].profitStepHit = 0;
+   g_tracks[sz].riskPct       = riskPct;
+   g_tracks[sz].tierLabel     = tierLbl;
    return sz;
 }
 
@@ -820,9 +829,38 @@ void ManageAllPositionsBeAndTrail()
 
       double targetSl = curSl;
       bool triggerBeMsg = false;
+      int  newStepHit = g_tracks[idx].profitStepHit;
+      double stepLockR = 0.0;
+      double stepTrigR = 0.0;
 
-      // Optional Breakeven Lock when InpBreakevenTriggerR > 0
-      if(InpBreakevenTriggerR > 0.0 && !g_tracks[idx].beLocked && rPeak >= InpBreakevenTriggerR)
+      // 3-Step Profit Lock Ladder (for AI Vision mode: +0.6R->+0.05R, +1.0R->+0.35R, +1.5R->+0.80R)
+      if(InpEnableProfitSteps)
+      {
+         int candStep = 0;
+         double candLock = 0.0, candTrig = 0.0;
+         if(InpStep3TriggerR > 0.0 && rPeak >= InpStep3TriggerR)
+         { candStep = 3; candLock = InpStep3LockR; candTrig = InpStep3TriggerR; }
+         else if(InpStep2TriggerR > 0.0 && rPeak >= InpStep2TriggerR)
+         { candStep = 2; candLock = InpStep2LockR; candTrig = InpStep2TriggerR; }
+         else if(InpStep1TriggerR > 0.0 && rPeak >= InpStep1TriggerR)
+         { candStep = 1; candLock = InpStep1LockR; candTrig = InpStep1TriggerR; }
+
+         if(candStep > g_tracks[idx].profitStepHit)
+         {
+            double lockPx = (dir > 0) ? (openPx + candLock * g_tracks[idx].initSlDist)
+                                      : (openPx - candLock * g_tracks[idx].initSlDist);
+            if((dir > 0 && lockPx > targetSl && lockPx < bid - minStp) ||
+               (dir < 0 && (targetSl <= 0.0 || lockPx < targetSl) && lockPx > ask + minStp))
+            {
+               targetSl   = lockPx;
+               newStepHit = candStep;
+               stepLockR  = candLock;
+               stepTrigR  = candTrig;
+            }
+         }
+      }
+      // Classic Single-Step Breakeven Lock (when Profit Steps disabled and InpBreakevenTriggerR > 0)
+      else if(InpBreakevenTriggerR > 0.0 && !g_tracks[idx].beLocked && rPeak >= InpBreakevenTriggerR)
       {
          double bePx = (dir > 0) ? (openPx + InpBreakevenBufferR * g_tracks[idx].initSlDist)
                                  : (openPx - InpBreakevenBufferR * g_tracks[idx].initSlDist);
@@ -870,7 +908,16 @@ void ManageAllPositionsBeAndTrail()
       bool improved = (dir > 0) ? (normSl > curSl + pt) : (curSl <= 0.0 || normSl < curSl - pt);
       if(improved && g_trade.PositionModify(tk, normSl, curTp))
       {
-         if(triggerBeMsg)
+         if(newStepHit > g_tracks[idx].profitStepHit)
+         {
+            g_tracks[idx].profitStepHit = newStepHit;
+            g_tracks[idx].beLocked = true;
+            string sMsg = StringFormat("ล็อกกำไรขั้น %d (+%.2fR) [%s #%I64u] SL->%.2f (ถึง +%.1fR แล้ว!)",
+                                       newStepHit, stepLockR, _Symbol, tk, normSl, stepTrigR);
+            if(InpLogEvents) Print(sMsg);
+            NotifyMobile(sMsg);
+         }
+         else if(triggerBeMsg)
          {
             g_tracks[idx].beLocked = true;
             string msg = StringFormat("ล็อกกันทุน +1.0R [%s #%I64u] SL->%.2f (เปิดโควตาเสี่ยง 0%% พร้อมซ้อนไม้ต่อ!)",

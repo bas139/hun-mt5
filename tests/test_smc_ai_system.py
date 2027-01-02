@@ -196,9 +196,13 @@ def test_mql5_smc_ai_prod_all_5_pillars_static_audit():
     assert re.search(r"InpEnableTurboM5=true", xau_turbo_preset)
     assert re.search(r"InpTurboBreak8MinAdx=22\.0", xau_turbo_preset)
 
-    # v1.24 Prop-Firm Hard Account DD Lock & Floating Close-All Armor
+    # v1.24 Prop-Firm Hard Account DD Lock & v1.25 3-Step Profit Lock Ladder (AI Vision only)
     assert "InpMaxAccountDdPct" in src and "InpHardCloseOnBreaker" in src
     assert "AQ_SMCAI_%I64d_PEAKEQ" in src and "g_accountDdHalted" in src
+    assert "InpEnableProfitSteps" in src and "InpStep1TriggerR" in src and "InpStep3LockR" in src
+    assert re.search(r"InpEnableProfitSteps=true", vision_preset)
+    assert re.search(r"InpEnableProfitSteps=true", xau)
+    assert "InpEnableProfitSteps=true" not in xau_turbo_preset
     for prop_fn, prop_magic in [
         ("AuraQuant_SMC_AI_BTCUSDm_PROP.set", "202662"),
         ("AuraQuant_SMC_AI_XAUUSDm_PROP.set", "202665"),
