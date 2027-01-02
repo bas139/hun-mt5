@@ -373,6 +373,16 @@ def test_v122_chart_vision_renderer_numeric_packet_and_risk_cage(tmp_path: Path)
     )
     assert dec_nomart.action == "HOLD" and dec_nomart.risk_pct == 0.0
 
+    # 2d. Active Safe Pyramiding: profitable position (+0.20R >= +0.15R) IS allowed to PYRAMID!
+    win_pos = LivePositionState(304, "BUY", 85000.0, 85100.0, 84500.0, 86000.0, 100.0, 0.20, 2)
+    dec_pyr = brain.decide_autonomous_vision(
+        symbol="BTCUSDm", price=85100.0, spread_px=12.0, atr_m15=160.0, atr_h1=400.0,
+        bar_time=weekday_ts, smc_m15=snap, numeric_packet=packet, chart_png=png_bytes,
+        ml_pred=ml_pred, news_state=NewsGuardState(False, 0, "", []),
+        open_position=win_pos, allow_pyramiding=True,
+    )
+    assert dec_pyr.action == "BUY" and dec_pyr.risk_pct == 1.00 and dec_pyr.rr_ratio >= 1.50
+
 
 def test_layer3_forexfactory_usd_calendar_backup_blackout():
     """Verify Layer 3 ForexFactory JSON calendar enforces USD High (+-30m) and Med (+-15m) blackouts."""

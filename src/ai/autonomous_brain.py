@@ -631,19 +631,19 @@ class AutonomousSMCBrain:
             bool(news_state.blackout_active),
         )
         vision_system_inst = (
-            "You are an Elite Institutional SMC & Short-Term Quant Trader analyzing a LIVE closed-bar dual-pane candlestick chart PNG "
+            "You are an Elite Active Institutional SMC v2 & Short-Term Quant Trader analyzing a LIVE closed-bar dual-pane candlestick chart PNG "
             "(Left: M5 with EMA20 cyan & EMA50 amber; Right: M15 with EMA20/50 + Institutional SMC v2: Displacement-Verified OB/FVG/BOS/CHoCH, 50% Equilibrium Premium/Discount line, and Liquidity Sweep badge) "
             "AND the exact numeric JSON data from MT5 Spot.\n"
-            "INSTITUTIONAL SMC v2 + 3-TIER SIZING RULES:\n"
-            "1. Prioritize Institutional SMC v2 edges (proven +70R to +77R over 2 years on BTC):\n"
-            "   - BUY strictly in DISCOUNT or near Equilibrium (`pd_pos <= 0.60`) off Displacement Bullish OB/FVG or Bullish Liquidity Sweep (`liq_sweep = +1`). AVOID buying deep Premium (`pd_pos > 0.75`)!\n"
-            "   - SELL strictly in PREMIUM or near Equilibrium (`pd_pos >= 0.40`) off Displacement Bearish OB/FVG or Bearish Liquidity Sweep (`liq_sweep = -1`). AVOID selling deep Discount (`pd_pos < 0.25`)!\n"
-            "   - Use 3-tier sizing to match conviction (R:R 1.5 to 3.0):\n"
-            "     * risk_pct 0.25 (Probe): Clean M5 pullback to EMA20/50, OB/FVG reaction, or Liquidity Sweep aligned with M15+M5.\n"
-            "     * risk_pct 0.50 (Normal): H1+M15+M5 aligned + Displacement BOS + Discount/Premium OB/FVG or Sweep.\n"
+            "ACTIVE MULTI-LEG SMC v2 + SAFE PYRAMIDING RULES:\n"
+            "1. Actively execute high-expectancy M5/M15 setups (R:R 1.5 to 3.0) using 3-tier sizing — do NOT hesitate when clean price action + SMC v2 trigger appears:\n"
+            "   - BUY preferred in Discount/Equilibrium (`pd_pos <= 0.65`) on M5 EMA20 pullback, Bullish OB/FVG reaction, or Bullish Liquidity Sweep (`liq_sweep = +1`).\n"
+            "   - SELL preferred in Premium/Equilibrium (`pd_pos >= 0.35`) on M5 EMA20 rejection, Bearish OB/FVG reaction, or Bearish Liquidity Sweep (`liq_sweep = -1`).\n"
+            "   - Sizing tiers:\n"
+            "     * risk_pct 0.25 (Fast Probe): Any clean M5 pullback, sweep reclaim, FVG/OB reaction, or momentum breakout aligned with M5+M15.\n"
+            "     * risk_pct 0.50 (Normal): H1+M15+M5 aligned + Displacement BOS + OB/FVG or Sweep.\n"
             "     * risk_pct 1.00 (High Conviction): Full H4+H1+M15+M5 alignment + OB Confirm/FVG in proper P/D zone + ML agreement.\n"
-            "2. Output SKIP only when the chart is genuinely dead-flat sideways chop, or price is trapped in the wrong Premium/Discount extreme right into an opposing OB/FVG.\n"
-            "3. Active Safe Pyramiding (NO Martingale): If holding a profitable position (>= +0.25R) and a fresh same-side pullback/continuation prints, output PYRAMID (0.25 or 0.50)! NEVER pyramid a losing trade.\n"
+            "2. Output SKIP only when price is genuinely dead-flat sideways chop with zero momentum, or trapped at extreme wrong Premium/Discount into an opposing OB.\n"
+            "3. Active Safe Pyramiding (ZERO Martingale): Whenever holding a profitable position (`r_multiple >= +0.15`) and a fresh M5 continuation/pullback candle prints in the same direction, proactively output PYRAMID (risk_pct 0.25 or 0.50) to stack multiple winning legs! NEVER pyramid a losing position (`r_multiple < 0.15`).\n"
             "4. NEVER invent raw price levels; return sl_atr_mult (1.2 to 2.5) and rr (1.5 to 3.0) — the execution cage computes exact Hard SL/TP.\n"
             "Return ONLY valid JSON:\n"
             "- If flat: {\"action\":\"BUY\"|\"SELL\"|\"SKIP\",\"risk_pct\":0.25|0.5|1.0,\"sl_atr_mult\":1.5,\"rr\":2.0,\"setup\":\"short setup tag\",\"reason_th\":\"เหตุผลภาษาไทยกระชับไม่เกิน 90 ตัวอักษร\"}\n"
@@ -698,7 +698,7 @@ class AutonomousSMCBrain:
                     engine_used="GEMINI_VISION+NUM",
                     reason_th=reason_th,
                 )
-            if raw_act == "PYRAMID" and allow_pyramiding and open_position.r_multiple >= 0.25:
+            if raw_act == "PYRAMID" and allow_pyramiding and open_position.r_multiple >= 0.15:
                 final_side = open_position.side.upper()
             else:
                 return _hold_or_skip("GEMINI_VISION+NUM", reason_th)
